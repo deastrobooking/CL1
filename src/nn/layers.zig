@@ -17,6 +17,13 @@ pub fn initUniform(t: Tensor, rng: std.Random, scale: f32) !void {
     for (try t.writable()) |*v| v.* = (rng.float(f32) * 2 - 1) * scale;
 }
 
+/// He initialization: normal with standard deviation sqrt(2 / fan_in), for
+/// weights that feed a ReLU.
+pub fn initHe(t: Tensor, rng: std.Random, fan_in: usize) !void {
+    const sd: f32 = @sqrt(2.0 / @as(f32, @floatFromInt(@max(fan_in, 1))));
+    for (try t.writable()) |*v| v.* = rng.floatNorm(f32) * sd;
+}
+
 /// y = x W + b with x [batch, in], W [in, out], b [out].
 pub const Linear = struct {
     w: Tensor,

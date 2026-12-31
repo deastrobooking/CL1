@@ -32,6 +32,7 @@ const quant = @import("../quant/quant.zig");
 const rules = @import("rules.zig");
 const gemm = @import("../ops/gemm.zig");
 const spatial = @import("../ops/spatial.zig");
+const norm = @import("../ops/norm.zig");
 
 const A = std.mem.Allocator;
 const Tensor = core.Tensor;
@@ -316,6 +317,22 @@ pub const Tape = struct {
     pub fn conv2d(tape: *Tape, x: ValueId, w: ValueId, o: spatial.ConvOptions) !ValueId {
         const c = try spatial.Conv.init((try tape.value(x)).l, (try tape.value(w)).l, o);
         return tape.apply(.{ .conv2d = o }, x, w, &c.shape());
+    }
+
+    /// Normalizes the last axis by its mean and variance over every other
+    /// element. Add `mul` and `add` nodes for scale and shift.
+    pub fn batchNorm(tape: *Tape, a: ValueId, eps: f32) !ValueId {
+        const x = try tape.value(a);
+        if (x.l.rank < 2 or x.l.d[x.l.rank - 1] > norm.max_channels or try x.l.count() == 0) return error.Shape;
+        return tape.apply(.{ .batch_norm = eps }, a, a, x.dims());
+    }
+
+    /// [2, c]: the means and variances `batchNorm` would use, for the
+    /// running statistics of a model. Carries no gradient.
+    pub fn batchMoments(tape: *Tape, a: ValueId) !ValueId {
+        const x = try tape.value(a);
+        if (x.l.rank < 2 or x.l.d[x.l.rank - 1] > norm.max_channels or try x.l.count() == 0) return error.Shape;
+        return tape.apply(.batch_moments, a, a, &.{ 2, x.l.d[x.l.rank - 1] });
     }
 
     /// Max or average pooling of images [n, h, w, c].

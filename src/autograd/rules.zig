@@ -16,6 +16,7 @@ const quant = @import("../quant/quant.zig");
 const schema = @import("../ops/schema.zig");
 const gemm = @import("../ops/gemm.zig");
 const spatial = @import("../ops/spatial.zig");
+const norm = @import("../ops/norm.zig");
 const rows = @import("../ops/rows.zig");
 
 const A = std.mem.Allocator;
@@ -31,6 +32,10 @@ pub const Op = union(enum) {
     /// Images in the first operand, filters in the second.
     conv2d: spatial.ConvOptions,
     pool2d: spatial.PoolOptions,
+    /// Normalization of the last axis over everything else; `eps`.
+    batch_norm: f32,
+    /// Channel means and variances, [2, c]. Not differentiated.
+    batch_moments,
     /// Integer class targets, one per batch row.
     softmax_ce: []u32,
     fake_quant: quant.Params,
@@ -48,7 +53,7 @@ pub const Op = union(enum) {
     pub fn isBinary(op: Op) bool {
         return switch (op) {
             .binary, .matmul, .geometric, .conv2d, .scan => true,
-            .pool2d, .unary, .sum, .view, .softmax_ce, .fake_quant, .softmax, .layer_norm => false,
+            .pool2d, .batch_norm, .batch_moments, .unary, .sum, .view, .softmax_ce, .fake_quant, .softmax, .layer_norm => false,
         };
     }
 };
@@ -71,6 +76,8 @@ pub fn reads(op: Op, dx: bool, dy: bool) Reads {
         .matmul, .conv2d => .{ .x = dy, .y = dx },
         // Max pooling finds its winners again; an average needs nothing.
         .pool2d => |p| .{ .x = p.kind == .max },
+        .batch_norm => .{ .x = true },
+        .batch_moments => .{},
         .unary => |u| .{ .out = u != .neg },
         .geometric => .{ .x = true, .y = true },
         .softmax_ce, .fake_quant, .layer_norm => .{ .x = true },
@@ -101,7 +108,10 @@ pub fn eval(cx: Context, op: Op, x: Tensor, y: Tensor, out: []f32) !void {
             defer w.deinit(cx.scratch);
             switch (cx.policy) {
                 .strict => spatial.conv(false, c, a.data, w.data, out),
-                .fma_allowed => spatial.conv(true, c, a.data, w.data, out),
+                .fma_allowed => if (spatial.useMatrix(c))
+                    try spatial.convMatrix(cx.scratch, cx.team, c, a.data, w.data, out)
+                else
+                    spatial.conv(true, c, a.data, w.data, out),
             }
         },
         .pool2d => |o| {
@@ -109,6 +119,12 @@ pub fn eval(cx: Context, op: Op, x: Tensor, y: Tensor, out: []f32) !void {
             const a = try cpu.Dense.of(cx.scratch, x);
             defer a.deinit(cx.scratch);
             spatial.pool(p, a.data, out);
+        },
+        .batch_norm, .batch_moments => {
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            const channels = x.l.d[x.l.rank - 1];
+            if (op == .batch_norm) norm.batchNorm(a.data, channels, op.batch_norm, out) else norm.moments(a.data, channels, out);
         },
         .softmax_ce => |targets| out[0] = try cpu.softmaxCrossEntropy(x, targets, null, 1),
         .fake_quant => |p| {
@@ -140,6 +156,12 @@ pub fn eval(cx: Context, op: Op, x: Tensor, y: Tensor, out: []f32) !void {
 /// Row length of the last-axis kernels. Recording rejects rank 0.
 fn lastAxis(l: Layout) usize {
     return l.d[l.rank - 1];
+}
+
+/// True if `operand` is dense and its shape is the output's trailing axes.
+fn repeats(operand: Layout, out: Layout) !bool {
+    return operand.rank <= out.rank and try operand.contiguous() and try operand.count() != 0 and
+        std.mem.eql(usize, operand.d[0..operand.rank], out.d[out.rank - operand.rank .. out.rank]);
 }
 
 /// d[map.pos(j)] += sign * g[j]. An operand whose shape is the output's
@@ -176,6 +198,22 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
                 // Only the other operand is read, so the one being
                 // differentiated may already have been released.
                 .mul => {
+                    // Dense operands that cover the output or its trailing
+                    // axes, such as a per-channel gain, need no index maps.
+                    if (try repeats(x.l, out.l) and try repeats(y.l, out.l)) {
+                        // As below, only the other operand's payload exists.
+                        const nx = try x.l.count();
+                        const ny = try y.l.count();
+                        if (dx) |d| {
+                            const yd = (try y.span()).?;
+                            for (g, 0..) |gj, j| d[j % nx] += gj * yd[j % ny];
+                        }
+                        if (dy) |d| {
+                            const xd = (try x.span()).?;
+                            for (g, 0..) |gj, j| d[j % ny] += gj * xd[j % nx];
+                        }
+                        return;
+                    }
                     if (dx) |d| {
                         const py = try y.l.expand(out.l);
                         for (g, 0..) |gj, j| d[lx.pos(j)] += gj * y.st.data[py.pos(j)];
@@ -220,6 +258,20 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
         .conv2d => |o| {
             const c = try spatial.Conv.init(x.l, y.l, o);
             const fused = cx.policy == .fma_allowed;
+            if (fused and spatial.useMatrix(c)) {
+                // As below, only the operand each derivative reads exists.
+                if (dx) |d| {
+                    const w = try cpu.Dense.of(cx.scratch, y);
+                    defer w.deinit(cx.scratch);
+                    try spatial.convMatrixPull(cx.scratch, cx.team, c, &.{}, w.data, g, d, null);
+                }
+                if (dy) |d| {
+                    const a = try cpu.Dense.of(cx.scratch, x);
+                    defer a.deinit(cx.scratch);
+                    try spatial.convMatrixPull(cx.scratch, cx.team, c, a.data, &.{}, g, null, d);
+                }
+                return;
+            }
             // Each derivative reads only the other operand.
             if (dx) |d| {
                 const w = try cpu.Dense.of(cx.scratch, y);
@@ -241,6 +293,13 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
             defer a.deinit(cx.scratch);
             spatial.poolPull(p, a.data, g, d);
         },
+        .batch_norm => |eps| {
+            const d = dx orelse return;
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            norm.batchNormPull(a.data, x.l.d[x.l.rank - 1], eps, g, d);
+        },
+        .batch_moments => {},
         .softmax_ce => |targets| _ = try cpu.softmaxCrossEntropy(x, targets, dx orelse return, g[0]),
         .fake_quant => |p| {
             const d = dx orelse return;

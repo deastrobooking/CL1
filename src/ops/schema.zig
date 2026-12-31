@@ -25,6 +25,8 @@ pub const OpId = enum(u32) {
     conv2d = 80,
     max_pool2d = 81,
     avg_pool2d = 82,
+    batch_norm = 83,
+    batch_moments = 84,
     scan = 96,
 };
 pub const extension_base: u32 = 0x8000_0000;
@@ -50,6 +52,8 @@ pub const Family = enum {
     row_map,
     /// First-order linear recurrence along the last axis.
     recurrence,
+    /// Statistics per channel over every other axis.
+    channel_norm,
 };
 
 pub const Effects = enum { pure };
@@ -106,6 +110,8 @@ pub const registry = [_]Spec{
     .{ .id = .geometric, .name = "geometric", .family = .structured_bilinear, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
     .{ .id = .conv2d, .name = "conv2d", .family = .spatial_product, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
     .{ .id = .max_pool2d, .name = "max_pool2d", .family = .spatial_pool, .arity = 1, .saves = .{ .in0 = true } },
+    .{ .id = .batch_norm, .name = "batch_norm", .family = .channel_norm, .arity = 1, .saves = .{ .in0 = true } },
+    .{ .id = .batch_moments, .name = "batch_moments", .family = .channel_norm, .arity = 1, .saves = .{} },
     .{ .id = .avg_pool2d, .name = "avg_pool2d", .family = .spatial_pool, .arity = 1, .saves = .{} },
     .{ .id = .softmax, .name = "softmax", .family = .row_map, .arity = 1, .saves = .{ .out = true } },
     .{ .id = .layer_norm, .name = "layer_norm", .family = .row_map, .arity = 1, .saves = .{ .in0 = true } },

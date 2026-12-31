@@ -27,6 +27,25 @@ fn dispatch(team: ?*Team, job: *const g05.Job) void {
     job.run();
 }
 
+/// Runs `body(context, lo, hi)` over disjoint ranges covering [0, units), on
+/// the team's threads when `work`, in elements touched, repays waking them.
+/// The body may only write what its own range owns.
+pub fn forRange(team: ?*Team, units: usize, work: usize, context: anytype, comptime body: fn (@TypeOf(context), usize, usize) void) void {
+    const Context = @TypeOf(context);
+    const Run = struct {
+        job: g05.Job,
+        context: Context,
+        // The team hands out rows in eights; one unit is one eight.
+        fn range(job: *const g05.Job, lo: usize, hi: usize) void {
+            const run: *const @This() = @fieldParentPtr("job", job);
+            body(run.context, lo / 8, hi / 8);
+        }
+    };
+    const run = Run{ .context = context, .job = .{ .s = .{ .m = units * 8, .k = 0, .n = 0 }, .a = &.{}, .p = &.{}, .c = &.{}, .opts = .{}, .runRange = Run.range } };
+    if (team) |t| if (work >= 1 << 14) return t.run(&run.job);
+    run.job.run();
+}
+
 /// Default tile. Chosen by measurement, not by native register width: on an
 /// Apple M3 (128-bit NEON) the 8-lane tile reaches about 80 GFLOP/s against
 /// 35-55 for the 4- and 16-lane tiles. Re-measure with `zig build bench`

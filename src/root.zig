@@ -20,6 +20,7 @@ pub const cpu = @import("ops/cpu.zig");
 pub const clifford = @import("ops/clifford.zig");
 pub const gemm = @import("ops/gemm.zig");
 pub const spatial = @import("ops/spatial.zig");
+pub const norm = @import("ops/norm.zig");
 pub const rows = @import("ops/rows.zig");
 pub const autograd = @import("autograd/tape.zig");
 pub const compile = struct {
@@ -33,6 +34,7 @@ pub const nn = struct {
 pub const train = @import("train/optimizer.zig");
 pub const data = struct {
     pub const idx = @import("data/idx.zig");
+    pub const cifar = @import("data/cifar.zig");
     pub const sampler = @import("data/sampler.zig");
 };
 pub const quant = @import("quant/quant.zig");

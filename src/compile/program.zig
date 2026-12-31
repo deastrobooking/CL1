@@ -267,7 +267,7 @@ pub const Program = struct {
             if (!live[n.out] or n.op == .view or done[j]) continue;
             // The image may not need a gradient: that path is not fused.
             if (opts.fusion and n.op == .conv2d and !path[n.in[0]]) {
-                if (matchConvPool(nodes, values, uses, consumer, n)) |m| {
+                if (matchConvPool(tape.policy, nodes, values, uses, consumer, n)) |m| {
                     if (producer[m.bias] == null or producer[m.bias].? < j) {
                         for ([_]u32{ n.out, nodes[m.add].out, nodes[m.pool].out }) |v| values[v].kind = .elided;
                         for ([_]u32{ m.add, m.pool, m.relu }) |k| done[k] = true;
@@ -389,7 +389,7 @@ pub const Program = struct {
     /// conv2d -> add(channel bias) -> 2x2 max pool -> relu, with no other use
     /// of anything in between, on a shape the fused kernel covers. The filter
     /// and bias must be used only here, so gradients accumulate in one order.
-    fn matchConvPool(nodes: []const Node, values: []const Value, uses: []const u32, consumer: []const u32, c: Node) ?Block {
+    fn matchConvPool(policy: schema.NumericPolicy, nodes: []const Node, values: []const Value, uses: []const u32, consumer: []const u32, c: Node) ?Block {
         const single = struct {
             fn of(vs: []const Value, us: []const u32, v: u32) bool {
                 return us[v] == 1 and !vs[v].output;
@@ -413,6 +413,8 @@ pub const Program = struct {
         if (relu.op != .unary or relu.op.unary != .relu) return null;
         const shape = spatial.Conv.init(values[c.in[0]].l, values[c.in[1]].l, c.op.conv2d) catch return null;
         if (spatial.ConvPool.init(shape) == null) return null;
+        // The eager tape would take the matrix route, with other rounding.
+        if (policy == .fma_allowed and spatial.useMatrix(shape)) return null;
         return .{ .add = add_i, .bias = bias, .pool = pool_i, .relu = relu_i };
     }
 
@@ -600,10 +602,16 @@ pub const Program = struct {
                 const x = p.values[node.in[0]];
                 const y = p.values[node.in[1]];
                 if (node.op == .fake_quant or node.op == .pool2d) return x.count + slack;
+                if (node.op == .batch_norm or node.op == .batch_moments) return x.count + slack;
                 if (node.op == .softmax or node.op == .layer_norm) return x.count + slack;
                 if (node.op == .scan) return x.count + y.count + 2 * slack;
                 // Dense copies of strided operands.
-                if (node.op == .conv2d) return x.count + y.count + 2 * slack;
+                if (node.op == .conv2d) {
+                    const copies = x.count + y.count + 2 * slack;
+                    if (p.policy != .fma_allowed) return copies;
+                    const c = try spatial.Conv.init(x.l, y.l, node.op.conv2d);
+                    return if (spatial.useMatrix(c)) copies + try spatial.matrixScratch(c) else copies;
+                }
                 if (node.op != .matmul or p.policy != .fma_allowed) return 0;
                 const m = x.l.d[0];
                 const k = x.l.d[1];

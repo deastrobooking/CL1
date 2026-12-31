@@ -673,3 +673,26 @@ test "a fused convolution block equals the eager tape" {
         try parity(sharedBias, block_shapes, &.{ 1, 2 }, policy, 0);
     }
 }
+
+// { x[3,4,4,9], k1[3,3,9,8], k2[1,1,8,8], gain[8], shift[8], w[8,5] }: a small
+// residual block with batch norm, a matrix-route convolution under fma, and
+// global average pooling.
+const residual_shapes: []const []const usize = &.{ &.{ 3, 4, 4, 9 }, &.{ 3, 3, 9, 8 }, &.{ 1, 1, 8, 8 }, &.{8}, &.{8}, &.{ 8, 5 } };
+
+fn residual(t: *Tape, v: []const ValueId) !ValueId {
+    const a = try t.conv2d(v[0], v[1], .{ .padding = 1 });
+    const n = try t.add(try t.mul(try t.batchNorm(a, 1e-5), v[3]), v[4]);
+    const b = try t.conv2d(try t.relu(n), v[2], .{});
+    const joined = try t.relu(try t.add(b, a));
+    const pooled = try t.reshape(try t.pool2d(joined, .{ .kind = .average, .size = 4, .stride = 4 }), &.{ 3, 8 });
+    return t.softmaxCrossEntropy(try t.matmul(pooled, v[5]), &.{ 1, 4, 0 });
+}
+
+test "a residual block with batch norm equals the eager tape" {
+    // The one fusion is the gain and shift of the norm, as mul + add.
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        try parity(residual, residual_shapes, &.{ 0, 1, 2, 3, 4, 5 }, policy, 1);
+        try parity(residual, residual_shapes, &.{1}, policy, 1);
+        try parity(residual, residual_shapes, &.{ 2, 3 }, policy, 1);
+    }
+}

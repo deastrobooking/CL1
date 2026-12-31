@@ -8,6 +8,7 @@
 //! multiply and add (`strict`).
 const std = @import("std");
 const layout = @import("../core/layout.zig");
+const gemm = @import("gemm.zig");
 const Layout = layout.Layout;
 
 /// Lanes per vector; a shorter last block is done one channel at a time.
@@ -178,6 +179,166 @@ pub fn convInputPull(comptime fused: bool, c: Conv, g: []const f32, w: []const f
                     }
                 }
             }
+        }
+    }
+}
+
+// The matrix route: one patch row per output position, so a convolution and
+// both its pullbacks are packed products (guide 05), threaded by the team.
+// Under `fma_allowed` it replaces the direct kernels when there are many
+// input channels, where those loop one scalar at a time.
+
+/// Whether a `fma_allowed` convolution takes the matrix route.
+pub fn useMatrix(c: Conv) bool {
+    return c.ci >= 8;
+}
+
+/// Patch rows aimed for in one product.
+const rows_per_product = 4096;
+
+fn imagesPerProduct(c: Conv) usize {
+    return @max(1, @min(c.n, rows_per_product / (c.oh * c.ow)));
+}
+
+/// Upper bound, in f32 elements, on what the matrix route takes from scratch.
+pub fn matrixScratch(c: Conv) !usize {
+    const rows = imagesPerProduct(c) * c.oh * c.ow;
+    const k = c.kh * c.kw * c.ci;
+    const slack = 8 * 16;
+    return 3 * rows * k + k * c.co + slack +
+        try gemm.packedLen(k, c.co) + try gemm.packedLen(rows, c.co) + try gemm.packedLen(c.co, k);
+}
+
+const Copy = struct { c: Conv, first: usize, count: usize, from: []const f32, to: []f32 };
+
+/// Rows [lo, hi) of col[rows, kh*kw*ci], the patches of `count` images
+/// starting at `first`.
+fn gatherRows(a: Copy, lo: usize, hi: usize) void {
+    const c = a.c;
+    const s = c.o.stride;
+    const d = c.o.dilation;
+    const pad = c.o.padding;
+    var at = lo * c.kh * c.kw * c.ci;
+    for (lo..hi) |row| {
+        const sample = a.first + row / (c.oh * c.ow);
+        const i = row / c.ow % c.oh;
+        const j = row % c.ow;
+        for (0..c.kh) |r| {
+            const ih = i * s + r * d;
+            for (0..c.kw) |q| {
+                const iw = j * s + q * d;
+                const to = a.to[at..][0..c.ci];
+                if (ih >= pad and ih - pad < c.h and iw >= pad and iw - pad < c.w) {
+                    @memcpy(to, a.from[((sample * c.h + ih - pad) * c.w + iw - pad) * c.ci ..][0..c.ci]);
+                } else @memset(to, 0);
+                at += c.ci;
+            }
+        }
+    }
+}
+
+fn gather(team: ?*gemm.Team, c: Conv, first: usize, count: usize, x: []const f32, col: []f32) void {
+    const rows = count * c.oh * c.ow;
+    gemm.forRange(team, rows, rows * c.kh * c.kw * c.ci, Copy{ .c = c, .first = first, .count = count, .from = x, .to = col }, gatherRows);
+}
+
+/// The adjoint of `gather`, for input rows [lo, hi) counted across the
+/// images: adds back every patch element read from them. Each pixel receives
+/// its terms in the order of the patch rows, whatever the split.
+fn scatterRows(a: Copy, lo: usize, hi: usize) void {
+    const c = a.c;
+    const s = c.o.stride;
+    const d = c.o.dilation;
+    const pad = c.o.padding;
+    const k = c.kh * c.kw * c.ci;
+    for (lo..hi) |unit| {
+        const image = unit / c.h;
+        const ih = unit % c.h + pad;
+        const pixels = a.to[(a.first + image) * c.h * c.w * c.ci + unit % c.h * c.w * c.ci ..][0 .. c.w * c.ci];
+        // A later filter row means an earlier patch, so rows run backwards.
+        var r = c.kh;
+        while (r > 0) {
+            r -= 1;
+            if (ih < r * d or (ih - r * d) % s != 0) continue;
+            const i = (ih - r * d) / s;
+            if (i >= c.oh) continue;
+            for (0..c.ow) |j| {
+                const patch = a.from[((image * c.oh + i) * c.ow + j) * k + r * c.kw * c.ci ..][0 .. c.kw * c.ci];
+                for (0..c.kw) |q| {
+                    const iw = j * s + q * d;
+                    if (iw < pad or iw - pad >= c.w) continue;
+                    for (pixels[(iw - pad) * c.ci ..][0..c.ci], patch[q * c.ci ..][0..c.ci]) |*o, v| o.* += v;
+                }
+            }
+        }
+    }
+}
+
+fn scatter(team: ?*gemm.Team, c: Conv, first: usize, count: usize, col: []const f32, dx: []f32) void {
+    gemm.forRange(team, count * c.h, col.len, Copy{ .c = c, .first = first, .count = count, .from = col, .to = dx }, scatterRows);
+}
+
+const Flip = struct { src: []const f32, rows: usize, cols: usize, dst: []f32 };
+
+/// Columns [lo, hi) of src[rows, cols] become rows of dst[cols, rows].
+fn flipColumns(f: Flip, lo: usize, hi: usize) void {
+    var top: usize = 0;
+    while (top < f.rows) : (top += 64) {
+        const bottom = @min(top + 64, f.rows);
+        for (lo..hi) |j| {
+            for (top..bottom) |i| f.dst[j * f.rows + i] = f.src[i * f.cols + j];
+        }
+    }
+}
+
+pub fn convMatrix(gpa: std.mem.Allocator, team: ?*gemm.Team, c: Conv, x: []const f32, w: []const f32, y: []f32) !void {
+    const k = c.kh * c.kw * c.ci;
+    const per = c.oh * c.ow;
+    const col = try gpa.alloc(f32, imagesPerProduct(c) * per * k);
+    defer gpa.free(col);
+    var first: usize = 0;
+    while (first < c.n) {
+        const count = @min(imagesPerProduct(c), c.n - first);
+        const m = count * per;
+        gather(team, c, first, count, x, col[0 .. m * k]);
+        try gemm.mul(gpa, team, .{ .m = m, .k = k, .n = c.co }, col[0 .. m * k], w, y[first * per * c.co ..][0 .. m * c.co], false);
+        first += count;
+    }
+}
+
+/// Accumulates the input gradient, the filter gradient, or both.
+pub fn convMatrixPull(gpa: std.mem.Allocator, team: ?*gemm.Team, c: Conv, x: []const f32, w: []const f32, g: []const f32, dx: ?[]f32, dw: ?[]f32) !void {
+    const k = c.kh * c.kw * c.ci;
+    const per = c.oh * c.ow;
+    const most = imagesPerProduct(c) * per;
+    var first: usize = 0;
+    if (dw) |d| {
+        const col = try gpa.alloc(f32, most * k);
+        defer gpa.free(col);
+        const flipped = try gpa.alloc(f32, most * k);
+        defer gpa.free(flipped);
+        while (first < c.n) {
+            const count = @min(imagesPerProduct(c), c.n - first);
+            const m = count * per;
+            gather(team, c, first, count, x, col[0 .. m * k]);
+            gemm.forRange(team, k, m * k, Flip{ .src = col[0 .. m * k], .rows = m, .cols = k, .dst = flipped[0 .. m * k] }, flipColumns);
+            try gemm.mul(gpa, team, .{ .m = k, .k = m, .n = c.co }, flipped[0 .. m * k], g[first * per * c.co ..][0 .. m * c.co], d, true);
+            first += count;
+        }
+    }
+    if (dx) |d| {
+        const wt = try gpa.alloc(f32, k * c.co);
+        defer gpa.free(wt);
+        gemm.transpose(w, k, c.co, wt);
+        const col = try gpa.alloc(f32, most * k);
+        defer gpa.free(col);
+        first = 0;
+        while (first < c.n) {
+            const count = @min(imagesPerProduct(c), c.n - first);
+            const m = count * per;
+            try gemm.mul(gpa, team, .{ .m = m, .k = c.co, .n = k }, g[first * per * c.co ..][0 .. m * c.co], wt, col[0 .. m * k], false);
+            scatter(team, c, first, count, col[0 .. m * k], d);
+            first += count;
         }
     }
 }
@@ -698,4 +859,91 @@ test "shapes the tiles cannot cover are not fused" {
     const narrow = try Conv.init(dims(&.{ 1, 4, 6, 1 }), dims(&.{ 1, 1, 1, 8 }), .{});
     const channels = try Conv.init(dims(&.{ 1, 4, 8, 1 }), dims(&.{ 1, 1, 1, 6 }), .{});
     for ([_]Conv{ odd, narrow, channels }) |c| try T.expect(ConvPool.init(c) == null);
+}
+
+// Small dyadic values keep every partial sum exact, so the matrix route must
+// give the very same results as the direct kernels in any summation order.
+test "scatter adds each pixel's terms in patch order" {
+    const a = T.allocator;
+    const c = try Conv.init(dims(&.{ 3, 7, 6, 2 }), dims(&.{ 3, 3, 2, 1 }), .{ .padding = 1 });
+    const k = c.kh * c.kw * c.ci;
+    const col = try a.alloc(f32, c.n * c.oh * c.ow * k);
+    defer a.free(col);
+    var prng = std.Random.DefaultPrng.init(9);
+    // Magnitudes far enough apart that another order gives other bits.
+    for (col) |*v| v.* = (prng.random().float(f32) - 0.5) * @as(f32, if (prng.random().boolean()) 1024 else 0.001);
+    var want: [3 * 7 * 6 * 2]f32 = @splat(0);
+    var got: [want.len]f32 = @splat(0);
+    var at: usize = 0;
+    for (0..c.n) |sample| for (0..c.oh) |i| for (0..c.ow) |j| for (0..c.kh) |r| for (0..c.kw) |q| {
+        if (i + r >= 1 and i + r - 1 < c.h and j + q >= 1 and j + q - 1 < c.w) {
+            const to = want[((sample * c.h + i + r - 1) * c.w + j + q - 1) * c.ci ..][0..c.ci];
+            for (to, col[at..][0..c.ci]) |*o, v| o.* += v;
+        }
+        at += c.ci;
+    };
+    scatter(null, c, 0, c.n, col, &got);
+    try T.expectEqualSlices(f32, &want, &got);
+}
+
+test "the matrix route equals the direct kernels, across product chunks" {
+    const a = T.allocator;
+    const c = try Conv.init(dims(&.{ 70, 9, 8, 9 }), dims(&.{ 3, 2, 9, 5 }), .{ .stride = 2, .padding = 2, .dilation = 2 });
+    var arena = std.heap.ArenaAllocator.init(a);
+    defer arena.deinit();
+    const m = arena.allocator();
+    const nx = 70 * 9 * 8 * 9;
+    const nw = 3 * 2 * 9 * 5;
+    const ny = 70 * c.oh * c.ow * 5;
+    const x = try m.alloc(f32, nx);
+    const w = try m.alloc(f32, nw);
+    const g = try m.alloc(f32, ny);
+    pattern(x, 5, 13, 0.0625);
+    pattern(w, 3, 11, 0.125);
+    pattern(g, 1, 7, 0.125);
+    const want = try m.alloc(f32, ny);
+    const got = try m.alloc(f32, ny);
+    conv(true, c, x, w, want);
+    try convMatrix(a, null, c, x, w, got);
+    try T.expectEqualSlices(f32, want, got);
+    const dx = try m.alloc(f32, 2 * nx);
+    const dw = try m.alloc(f32, 2 * nw);
+    pattern(dx[0..nx], 1, 5, 0.25);
+    pattern(dw[0..nw], 1, 5, 0.25);
+    @memcpy(dx[nx..], dx[0..nx]);
+    @memcpy(dw[nw..], dw[0..nw]);
+    convInputPull(true, c, g, w, dx[0..nx]);
+    convWeightPull(true, c, x, g, dw[0..nw]);
+    try convMatrixPull(a, null, c, x, w, g, dx[nx..], dw[nw..]);
+    try T.expectEqualSlices(f32, dx[0..nx], dx[nx..]);
+    try T.expectEqualSlices(f32, dw[0..nw], dw[nw..]);
+    // Worker threads split the copies and the products; the bits stay.
+    var team: gemm.Team = undefined;
+    try team.start(T.io, 5);
+    defer team.deinit();
+    for ([_]ConvOptions{ c.o, .{ .padding = 1 } }) |o| {
+        const d = try Conv.init(dims(&.{ 70, 9, 8, 9 }), dims(&.{ 3, 2, 9, 5 }), o);
+        const out = 70 * d.oh * d.ow * 5;
+        const alone = try m.alloc(f32, out);
+        const shared = try m.alloc(f32, out);
+        const back = try m.alloc(f32, out);
+        pattern(back, 1, 7, 0.125);
+        conv(true, d, x, w, alone);
+        try convMatrix(a, &team, d, x, w, shared);
+        try T.expectEqualSlices(f32, alone, shared);
+        @memset(dx, 0);
+        @memset(dw, 0);
+        convInputPull(true, d, back, w, dx[0..nx]);
+        convWeightPull(true, d, x, back, dw[0..nw]);
+        try convMatrixPull(a, &team, d, x, w, back, dx[nx..], dw[nw..]);
+        try T.expectEqualSlices(f32, dx[0..nx], dx[nx..]);
+        try T.expectEqualSlices(f32, dw[0..nw], dw[nw..]);
+    }
+    // The planner's bound covers it.
+    const room = try a.alloc(f32, try matrixScratch(c));
+    defer a.free(room);
+    var fixed = std.heap.FixedBufferAllocator.init(std.mem.sliceAsBytes(room));
+    try convMatrix(fixed.allocator(), null, c, x, w, got);
+    fixed.reset();
+    try convMatrixPull(fixed.allocator(), null, c, x, w, g, dx[nx..], dw[nw..]);
 }

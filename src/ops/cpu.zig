@@ -104,6 +104,15 @@ pub fn binary(op: Binary, p: BinaryPlan, x: Tensor, y: Tensor, dst: []f32) void 
 
 pub fn unary(op: Unary, x: Tensor, dst: []f32) void {
     const xd = x.st.data;
+    // A dense operand needs no index map.
+    if (x.span() catch null) |xs| {
+        switch (op) {
+            inline else => |o| for (dst, xs) |*v, a| {
+                v.* = apply1(o, a);
+            },
+        }
+        return;
+    }
     switch (op) {
         inline else => |o| for (dst, 0..) |*v, j| {
             v.* = apply1(o, xd[x.l.pos(j)]);

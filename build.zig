@@ -96,6 +96,33 @@ pub fn build(b: *std.Build) void {
     run_mnist.addPassthruArgs();
     b.step("mnist", "Train and test on MNIST (guide 08)").dependOn(&run_mnist.step);
 
+    // zig build cifar -- [directory] [--epochs N] ... ReleaseFast: an epoch
+    // of a residual network is minutes of arithmetic.
+    const cifar_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/train_cifar.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "cl1", .module = mod }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(cifar_tests).step);
+    const fast = b.addModule("cl1_cifar", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseFast,
+    });
+    const cifar = b.addExecutable(.{
+        .name = "train_cifar",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/train_cifar.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "cl1", .module = fast }},
+        }),
+    });
+    const run_cifar = b.addRunArtifact(cifar);
+    run_cifar.addPassthruArgs();
+    b.step("cifar", "Train and test a residual network on CIFAR-10").dependOn(&run_cifar.step);
+
     // zig build bench -- always ReleaseFast, numbers are meaningless otherwise
     const bench_mod = b.addModule("cl1_fast", .{
         .root_source_file = b.path("src/root.zig"),
