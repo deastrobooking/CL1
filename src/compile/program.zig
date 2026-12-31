@@ -5,11 +5,12 @@
 //! This is where three guides meet the unified engine:
 //!   06  joint schedule, seed, explicit gradient zeroing, partial targets
 //!   03  lifetimes derived from the schedule, never supplied by hand
-//!   04  dead-code elimination and matmul + bias (+ relu) fusion
+//!   04  dead-code elimination; matmul + bias (+ relu) and mul + add fusion
 //! Placement and its independent verifier are memory/plan.zig. Derivative
 //! rules are autograd/rules.zig, the same ones the eager tape runs.
 //!
-//! Under `strict`, a program's results equal the eager tape's bit for bit.
+//! Under either policy a program's results equal the eager tape's bit for
+//! bit: fusion removes buffers and passes, never a rounding step.
 const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
@@ -37,7 +38,7 @@ pub const Options = struct {
     targets: []const ValueId = &.{},
     /// Values that must survive the run so they can be read.
     outputs: []const ValueId = &.{},
-    /// Fold bias and relu into the packed matmul. Only under `fma_allowed`.
+    /// Fold bias and relu into matmul, and an add into the mul before it.
     fusion: bool = true,
 };
 
@@ -90,6 +91,8 @@ pub const Instr = union(enum) {
     /// matmul `node`, then add the dense row `bias`, then optionally relu,
     /// all in the last kernel pass, writing straight into value `out`.
     fused: struct { node: u32, bias: u32, relu: bool, out: u32 },
+    /// mul `node`, plus `addend`, in one pass into value `out`.
+    mul_add: struct { node: u32, addend: u32, out: u32 },
     zero: u32,
     seed: u32,
     pull: u32,
@@ -242,7 +245,19 @@ pub const Program = struct {
         var fused: usize = 0;
         for (nodes, 0..) |n, j| {
             if (!live[n.out] or n.op == .view or done[j]) continue;
-            if (opts.fusion and tape.policy == .fma_allowed and n.op == .matmul) {
+            if (opts.fusion and n.op == .binary and n.op.binary == .mul) {
+                if (matchAddend(nodes, values, uses, consumer, n)) |m| {
+                    // The addend must already exist where the mul runs.
+                    if (producer[m.addend] == null or producer[m.addend].? < j) {
+                        values[n.out].kind = .elided;
+                        done[m.add] = true;
+                        try code.append(a, .{ .mul_add = .{ .node = @intCast(j), .addend = m.addend, .out = nodes[m.add].out } });
+                        fused += 1;
+                        continue;
+                    }
+                }
+            }
+            if (opts.fusion and n.op == .matmul) {
                 if (matchBias(nodes, values, uses, consumer, n)) |m| {
                     // The bias must already exist where the matmul runs.
                     const bias_ready = producer[m.bias] == null or producer[m.bias].? < j;
@@ -304,6 +319,19 @@ pub const Program = struct {
         };
         try p.place(gpa, t, path); // allocates from `gpa` and `t`, never `arena`
         return p;
+    }
+
+    const Addend = struct { add: u32, addend: u32 };
+
+    /// mul -> add, the product used exactly once and already the sum's shape.
+    fn matchAddend(nodes: []const Node, values: []const Value, uses: []const u32, consumer: []const u32, mul: Node) ?Addend {
+        const m = mul.out;
+        if (uses[m] != 1 or values[m].output) return null;
+        const add_i = consumer[m];
+        const add = nodes[add_i];
+        if (add.op != .binary or add.op.binary != .add) return null;
+        if (!values[add.out].l.sameShape(values[m].l)) return null;
+        return .{ .add = add_i, .addend = if (add.in[0] == m) add.in[1] else add.in[0] };
     }
 
     const Match = struct { add: u32, bias: u32, relu: ?u32 };
@@ -386,6 +414,13 @@ pub const Program = struct {
                     try life.touch(f.bias, false);
                     try life.touch(f.out, false);
                 },
+                .mul_add => |f| {
+                    const node = p.nodes[f.node];
+                    try life.touch(node.in[0], false);
+                    try life.touch(node.in[1], false);
+                    try life.touch(f.addend, false);
+                    try life.touch(f.out, false);
+                },
                 .zero => |k| try life.touch(k, true),
                 .seed => |k| try life.touch(k, true),
                 .pull => |j| {
@@ -463,9 +498,10 @@ pub const Program = struct {
                 const y = p.values[p.nodes[f.node].in[1]];
                 const k = x.l.d[1];
                 const n = y.l.d[1];
+                if (p.policy == .strict) return n + slack;
                 return x.count + y.count + n + try pack(k, n) + 4 * slack;
             },
-            .zero, .seed => return 0,
+            .mul_add, .zero, .seed => return 0,
         }
     }
 };

@@ -153,6 +153,44 @@ fn planned(gpa: std.mem.Allocator, tensors: [4]Tensor) !void {
     }
 }
 
+/// One-row inference, where packing the weights is a large share of a run.
+fn inference(gpa: std.mem.Allocator) !void {
+    var x = try Tensor.zeros(gpa, &.{ 1, 512 });
+    defer x.deinit();
+    var w = try Tensor.zeros(gpa, &.{ 512, 512 });
+    defer w.deinit();
+    fillSeq(x);
+    fillSeq(w);
+    var ids: [2]cl1.ValueId = undefined;
+    var out: cl1.ValueId = undefined;
+    var program = lowered: {
+        var tape = Tape.init(gpa);
+        defer tape.deinit();
+        tape.policy = .fma_allowed;
+        ids = .{ try tape.leaf(x, false), try tape.leaf(w, false) };
+        out = try tape.matmul(ids[0], ids[1]);
+        break :lowered try cl1.Program.lower(gpa, &tape, .{ .outputs = &.{out} });
+    };
+    defer program.deinit();
+    var s = try cl1.Session.bind(gpa, &program, &.{ .{ .id = ids[0], .t = x }, .{ .id = ids[1], .t = w } });
+    defer s.deinit();
+    const Run = struct {
+        s: *cl1.Session,
+        repack: ?cl1.ValueId,
+        fn run(c: @This()) !void {
+            for (0..100) |_| {
+                if (c.repack) |id| _ = try c.s.input(id);
+                std.mem.doNotOptimizeAway((try c.s.run()).loss);
+            }
+        }
+    };
+    const fresh = try best(9, Run{ .s = &s, .repack = ids[1] }, Run.run);
+    const cached = try best(9, Run{ .s = &s, .repack = null }, Run.run);
+    std.debug.print("\ninference, 1 x 512 by 512 x 512, fma\n", .{});
+    std.debug.print("  packing every run            {d:>9.1} us\n", .{fresh / 100 / 1e3});
+    std.debug.print("  packed once                  {d:>9.1} us  ({d:.1}x faster)\n", .{ cached / 100 / 1e3, fresh / cached });
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     io = init.io;
@@ -251,4 +289,5 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("  forward + backward, fma      {d:>9.3} ms  ({d:.1}x faster)\n", .{ tfast / 1e6, tb / tfast });
     try planned(gpa, .{ x, w1, w2, t });
     std.debug.print("  eager gradient payload       {d:>9} bytes  (parameters: {d} bytes)\n", .{ grad_bytes, (64 * 256 + 256 * 16) * 4 });
+    try inference(gpa);
 }

@@ -32,6 +32,12 @@ pub const Update = union(enum) {
     adam: *optim.Adam,
 };
 
+/// The packed form of a matmul's right operand, kept between runs.
+const Cache = struct {
+    buf: []f32,
+    packed_form: ?gemm.Packed = null,
+};
+
 pub const Result = struct {
     session: *const Session,
     epoch: u64,
@@ -65,6 +71,11 @@ pub const Session = struct {
     stores: []core.Storage,
     pins: []?core.Saved,
     ops: []rules.Op,
+    /// Per node: set for a packed matmul whose right operand is a port or a
+    /// constant, so its bytes change only through this session.
+    caches: []?Cache,
+    /// Times a cached operand was packed: once, then once per change.
+    packs: u64 = 0,
     /// One running sum per target, for micro-batch accumulation.
     sums: [][]f32,
     /// Passes accumulated since the last `apply` or `zeroGrad`.
@@ -132,12 +143,26 @@ pub const Session = struct {
             }
             st.* = .{ .allocator = a, .data = data };
         }
+        const caches = try a.alloc(?Cache, p.nodes.len);
+        @memset(caches, null);
+        if (p.policy == .fma_allowed) for (p.code) |instr| {
+            const j = switch (instr) {
+                .eval => |j| j,
+                .fused => |f| f.node,
+                else => continue,
+            };
+            if (p.nodes[j].op != .matmul) continue;
+            const y = p.values[p.nodes[j].in[1]];
+            const kind = p.values[y.root].kind;
+            if (kind != .leaf and kind != .constant) continue;
+            caches[j] = .{ .buf = try a.alloc(f32, try gemm.packedLen(y.l.d[0], y.l.d[1])) };
+        };
         const sums = try a.alloc([]f32, p.targets.len);
         for (sums, p.targets) |*sum, k| {
             sum.* = try a.alloc(f32, p.values[k].count);
             @memset(sum.*, 0);
         }
-        return .{ .arena = arena, .p = p, .work = work, .stores = stores, .pins = pins, .ops = ops, .sums = sums };
+        return .{ .arena = arena, .p = p, .work = work, .stores = stores, .pins = pins, .ops = ops, .caches = caches, .sums = sums };
     }
 
     /// Releases the bound tensors: parameters are uniquely owned again.
@@ -158,6 +183,8 @@ pub const Session = struct {
     }
 
     /// Write access to a non-trainable leaf, e.g. to load the next batch.
+    /// Write before the next run and call again for every later write: the
+    /// call is what tells the session to repack a cached operand.
     pub fn input(s: *Session, id: ValueId) ![]f32 {
         const k = try s.p.index(id);
         if (s.p.values[k].kind != .leaf or s.p.values[k].target) return error.BadPort;
@@ -280,6 +307,27 @@ pub const Session = struct {
         }
     }
 
+    /// The packed matmul of node `j`, repacking its right operand only if
+    /// the storage behind it has a new version.
+    fn cachedMatmul(s: *Session, scratch: A, j: u32, bias: ?u32, relu: bool, out: u32) !void {
+        const node = s.p.nodes[j];
+        const x = s.tensor(node.in[0]);
+        const y = s.tensor(node.in[1]);
+        const sh = try cpu.matmulShape(x, y);
+        // Constants never change and have no pin.
+        const revision: u64 = if (s.pins[s.p.values[node.in[1]].root]) |pin| pin.t.st.version else 0;
+        const cache = &s.caches[j].?;
+        if (cache.packed_form == null or cache.packed_form.?.revision != revision) {
+            const b = try cpu.Dense.of(scratch, y);
+            defer b.deinit(scratch);
+            cache.packed_form = try gemm.pack(cache.buf, b.data, sh.k, sh.n, revision);
+            s.packs += 1;
+        }
+        const a = try cpu.Dense.of(scratch, x);
+        const row: ?[]const f32 = if (bias) |k| (try cpu.Dense.of(scratch, s.tensor(k))).data else null;
+        try gemm.mulPacked(s.team, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, cache.packed_form.?, revision, row, relu, s.stores[out].data);
+    }
+
     fn poison(s: *Session, step: usize) void {
         for (s.p.lifetimes) |l| {
             if (l.end != step) continue;
@@ -294,10 +342,16 @@ pub const Session = struct {
         switch (instr) {
             .eval => |j| {
                 const node = s.p.nodes[j];
+                if (s.caches[j] != null) return s.cachedMatmul(scratch, j, null, false, node.out);
                 try rules.eval(cx, s.ops[j], s.tensor(node.in[0]), s.tensor(node.in[1]), s.stores[node.out].data);
             },
             .fused => |f| {
                 const node = s.p.nodes[f.node];
+                if (s.p.policy == .strict) {
+                    const bias = try cpu.Dense.of(scratch, s.tensor(f.bias));
+                    return cpu.matmulEpilogue(s.tensor(node.in[0]), s.tensor(node.in[1]), bias.data, f.relu, s.stores[f.out].data);
+                }
+                if (s.caches[f.node] != null) return s.cachedMatmul(scratch, f.node, f.bias, f.relu, f.out);
                 const x = s.tensor(node.in[0]);
                 const y = s.tensor(node.in[1]);
                 const sh = try cpu.matmulShape(x, y);
@@ -305,6 +359,10 @@ pub const Session = struct {
                 const b = try cpu.Dense.of(scratch, y);
                 const bias = try cpu.Dense.of(scratch, s.tensor(f.bias));
                 try gemm.mulFused(scratch, s.team, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, b.data, bias.data, f.relu, s.stores[f.out].data);
+            },
+            .mul_add => |f| {
+                const node = s.p.nodes[f.node];
+                try cpu.mulAdd(s.tensor(node.in[0]), s.tensor(node.in[1]), s.tensor(f.addend), s.stores[f.out].data);
             },
             .zero => |k| @memset(s.gradOf(k).?, 0),
             .seed => |k| s.gradOf(k).?[0] = 1,

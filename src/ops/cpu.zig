@@ -163,10 +163,18 @@ pub fn matmulShape(x: Tensor, y: Tensor) Error!MatmulShape {
 /// dst[m,n] = x[m,k] y[k,n], any strides on either input. i-p-j order so
 /// the inner loop streams a row of y and a row of dst.
 pub fn matmul(x: Tensor, y: Tensor, dst: []f32) Error!void {
+    return matmulEpilogue(x, y, null, false, dst);
+}
+
+/// `matmul`, then add the dense row `bias` and apply relu, each row as soon
+/// as it is complete. Same operations in the same order as the separate
+/// kernels, so the bits are the same.
+pub fn matmulEpilogue(x: Tensor, y: Tensor, bias: ?[]const f32, relu: bool, dst: []f32) Error!void {
     const sh = try matmulShape(x, y);
     std.debug.assert(dst.len == sh.m * sh.n);
+    if (bias) |b| std.debug.assert(b.len == sh.n);
     @memset(dst, 0);
-    if (dst.len == 0 or sh.k == 0) return;
+    if (dst.len == 0) return;
     const xd = x.st.data;
     const yd = y.st.data;
     for (0..sh.m) |i| {
@@ -185,7 +193,33 @@ pub fn matmul(x: Tensor, y: Tensor, dst: []f32) Error!void {
                 }
             }
         }
+        if (bias) |b| for (row, b) |*v, c| {
+            v.* += c;
+        };
+        if (relu) for (row) |*v| {
+            v.* = apply1(.relu, v.*);
+        };
     }
+}
+
+/// dst = x y + z, rounded twice (guide 04's `strict` multiply-add): the
+/// product must have the output's shape, and z broadcasts to it.
+pub fn mulAdd(x: Tensor, y: Tensor, z: Tensor, dst: []f32) Error!void {
+    const p = try BinaryPlan.init(x, y);
+    const lz = try z.l.expand(p.out);
+    try lz.check(z.st.data.len);
+    const n = dst.len;
+    if (n == 0) return;
+    if (denseSpan(x.st.data, p.x, p.out, n)) |xs| if (denseSpan(y.st.data, p.y, p.out, n)) |ys| if (denseSpan(z.st.data, lz, p.out, n)) |zs| {
+        for (dst, xs, ys, zs) |*v, a, b, c| {
+            const product = a * b;
+            v.* = product + c;
+        }
+        return;
+    };
+    // Any other layout: the product, then the addend in place.
+    binary(.mul, p, x, y, dst);
+    for (dst, 0..) |*v, j| v.* += z.st.data[lz.pos(j)];
 }
 
 /// Accumulating pullback of c = x y under `strict`.

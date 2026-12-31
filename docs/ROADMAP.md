@@ -16,8 +16,8 @@ The structured operations (Clifford, tensor train, scan) reuse the same layout, 
 | 01 Runtime | Layouts, views, ownership | `src/core/` | — |
 | 02 Tape | Logical gradients, epoch-checked ids, partial targets, replace/accumulate, atomic commit | `src/autograd/`: recording-checked ids, `reset`, `seal`, `backwardTargets` (all or nothing), `Grads.add`, `exportValue`; `Session.accumulate` / `apply` across micro-batches | Gradients are returned to the caller, not stored on the tape |
 | 03 Ownership | Generational tickets, alias classification, schedule-derived lifetimes, session checks | `src/core/alias.zig` (disjoint / same / overlap / unknown, injectivity); per-element writes through unique strided views; disjoint trainable slices of one buffer; one payload table (`rules.reads`) behind `seal` and lifetimes; `Session.poison_dead` audits those lifetimes | No ticket table: handles are reference counted, so releasing a copied handle twice is not caught, and there are no in-flight (device) reads |
-| 04 Plans | Graph → fused, scheduled, bound, allocation-free plan | `src/compile/`: dead-code elimination, matmul + bias (+ relu) fusion under `fma_allowed`, bound session | No `mul_add` fusion, no fusion under `strict` |
-| 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`: packed kernel, fused epilogue, optional worker team | Packs on every call (no cached packed weights); elementwise ops are not threaded |
+| 04 Plans | Graph → fused, scheduled, bound, allocation-free plan | `src/compile/`: dead-code elimination, matmul + bias (+ relu) and mul + add fusion under both policies, bound session | — |
+| 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`: packed kernel, fused epilogue, optional worker team; a session packs a port or constant right operand once per version | Elementwise ops are not threaded; transposed operands in the pullback are packed on every call |
 | 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | `src/compile/`, over all tape ops, with SGD and Adam / AdamW | — |
 
 The unified engine's eager tape still allocates on every step. A `Session` does not allocate after `bind`, which is the path for a real-time thread; no audio-thread harness exists to prove the timing side.
@@ -61,6 +61,8 @@ The same step lowered to a program (measured the same day):
 
 Lowering barely changes speed at this size, because matmul dominates; what it buys is a fixed workspace and no allocation. The team shows no reliable speedup here: repeat runs on a loaded machine were no faster than one thread, and one was three times slower. Only the largest products pass the size threshold, which is a starting value and has not been tuned.
 
+Packed-weight caching, `fma_allowed`, one input row of 512 by 512 x 512 weights: 66 µs packing on every run, 17 µs packed once (3.8x). The training step above gains little, because its batch of 128 makes packing a small share.
+
 Readings: the packed kernel closes a factor of 12 of the matmul gap on one thread. The 8-lane tile wins on this machine even though NEON registers hold 4 lanes, so the default tile is chosen by measurement. Gradient payload is 4.5x the parameters because intermediate gradients live until `Grads.deinit`.
 
 ## Kernel notes: what was taken and what was changed
@@ -100,8 +102,8 @@ Control flow in the tape (4.1), multithreaded determinism (4.3), audio publicati
 
 ## Suggested order
 
-1. **Outside-reference parity harness**: a script that writes golden inputs and outputs from PyTorch or tinygrad, and tests that load them. It is cheap, and everything after it gets checked for free.
-2. Cache packed frozen weights in a program, and tune the team threshold by measurement on an idle machine.
-3. Weight blob format with a fuzzed reader, then the freestanding int8 runtime for one MLP.
-4. LayerNorm, conv2d, attention, each behind the parity harness.
-5. Scan as a tape op (kernel and checkpointing already exist in `src/research/ssm.zig`).
+1. Tune the team threshold by measurement on an idle machine.
+2. Weight blob format with a fuzzed reader, then the freestanding int8 runtime for one MLP.
+3. LayerNorm, conv2d, attention.
+4. Scan as a tape op (kernel and checkpointing already exist in `src/research/ssm.zig`).
+5. **Outside-reference parity harness**: a script that writes golden inputs and outputs from PyTorch or tinygrad, and tests that load them. Deferred; until it exists, nothing is checked against an outside framework.

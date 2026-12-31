@@ -41,8 +41,26 @@ fn product(comptime E: type, gpa: A, team: ?*Team, s: Shape, a: []const f32, b: 
     dispatch(team, &job);
 }
 
+/// A packed right operand, tagged with the revision it was packed from.
+pub const Packed = Kernel.Packed;
+
+pub fn packedLen(k: usize, n: usize) !usize {
+    return Kernel.packedLen(k, n);
+}
+
+/// Packs b[k,n] into `buf`, which holds `packedLen(k, n)` elements.
+pub fn pack(buf: []f32, b: []const f32, k: usize, n: usize, revision: u64) !Packed {
+    return Kernel.pack(buf, b, k, n, revision);
+}
+
+/// c = relu?(a packed + bias). `error.Stale` if `w` is not from `revision`.
+pub fn mulPacked(team: ?*Team, s: Shape, a: []const f32, w: Packed, revision: u64, bias: ?[]const f32, relu: bool, c: []f32) !void {
+    const job = try Kernel.bind(s, a, w, revision, c, .{ .bias = bias, .relu = relu });
+    dispatch(team, &job);
+}
+
 /// c[m,n] (+)= a[m,k] b[k,n], all dense row-major. Packs b on every call,
-/// which is the eager-mode cost; a prepared plan would keep the packed copy.
+/// which is the eager-mode cost; a session keeps the packed copy instead.
 pub fn mulWith(comptime E: type, gpa: A, s: Shape, a: []const f32, b: []const f32, c: []f32, accumulate: bool) !void {
     return product(E, gpa, null, s, a, b, c, .{ .accumulate = accumulate });
 }

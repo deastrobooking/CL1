@@ -115,23 +115,79 @@ fn parity(build: Build, shapes: []const []const usize, pick: []const usize, poli
 }
 
 test "strict programs equal the eager tape bit for bit" {
-    try parity(mlp, mlp_shapes, &.{ 1, 2, 3, 4 }, .strict, 0);
+    try parity(mlp, mlp_shapes, &.{ 1, 2, 3, 4 }, .strict, 2);
     try parity(views, view_shapes, &.{ 0, 1 }, .strict, 0);
-    try parity(structured, structured_shapes, &.{ 0, 1, 2, 3 }, .strict, 0);
+    try parity(structured, structured_shapes, &.{ 0, 1, 2, 3 }, .strict, 1);
     try parity(tied, tied_shapes, &.{0}, .strict, 0);
 }
 
 test "fma programs, with fused epilogues, equal the eager fma tape" {
     try parity(mlp, mlp_shapes, &.{ 1, 2, 3, 4 }, .fma_allowed, 2);
     try parity(views, view_shapes, &.{ 0, 1 }, .fma_allowed, 0);
-    try parity(structured, structured_shapes, &.{ 0, 1, 2, 3 }, .fma_allowed, 0);
+    try parity(structured, structured_shapes, &.{ 0, 1, 2, 3 }, .fma_allowed, 1);
     try parity(tied, tied_shapes, &.{0}, .fma_allowed, 0);
 }
 
+fn affine(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[3,4], y[3,4], c[4], d[4,3] }
+    const dense = try t.add(try t.mul(v[0], v[1]), v[2]); // broadcast addend
+    const strided = try t.add(try t.reshape(v[2], &.{ 1, 4 }), try t.mul(try t.reverse(v[0], 1), try t.permute2(v[3], 0, 1)));
+    const squared = try t.add(try t.mul(dense, dense), strided); // one value in both slots
+    // The addend is recorded after the product, so this pair must not fuse.
+    const late = try t.mul(squared, v[1]);
+    return t.sum(try t.add(late, try t.tanh(v[0])));
+}
+const affine_shapes: []const []const usize = &.{ &.{ 3, 4 }, &.{ 3, 4 }, &.{4}, &.{ 4, 3 } };
+
+test "fused multiply-add equals the eager tape, whatever the layouts" {
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        try parity(affine, affine_shapes, &.{ 0, 1, 2, 3 }, policy, 3);
+        try parity(affine, affine_shapes, &.{2}, policy, 3);
+    }
+}
+
+test "a packed operand is reused until the session changes it" {
+    var x = try Tensor.from(alloc, &.{ 1, 3 }, &.{ 1, 2, 3 });
+    defer x.deinit();
+    var frozen = try filled(&.{ 3, 20 }, 1);
+    defer frozen.deinit();
+    var w = try filled(&.{ 20, 2 }, 2);
+    defer w.deinit();
+    var ids: [3]ValueId = undefined;
+    var loss: ValueId = undefined;
+    var p = lowered: {
+        var tape = Tape.init(alloc);
+        defer tape.deinit();
+        tape.policy = .fma_allowed;
+        ids = .{ try tape.leaf(x, false), try tape.leaf(frozen, false), try tape.leaf(w, true) };
+        loss = try tape.sum(try tape.matmul(try tape.matmul(ids[0], ids[1]), ids[2]));
+        break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[2..] });
+    };
+    defer p.deinit();
+    var s = try Session.bind(alloc, &p, &.{ .{ .id = ids[0], .t = x }, .{ .id = ids[1], .t = frozen }, .{ .id = ids[2], .t = w } });
+    defer s.deinit();
+
+    const first = (try s.run()).loss;
+    try T.expectEqual(@as(u64, 2), s.packs);
+    _ = try s.run();
+    (try s.input(ids[0]))[0] = 4; // a left operand is never packed
+    _ = try s.run();
+    try T.expectEqual(@as(u64, 2), s.packs);
+    _ = try s.train(.{ .sgd = .{ .lr = 0.1 } }); // its step changes w ...
+    _ = try s.run();
+    try T.expectEqual(@as(u64, 3), s.packs); // ... so w alone is repacked
+    const before = (try s.run()).loss;
+    for (try s.input(ids[1])) |*v| v.* = -v.*;
+    const after = (try s.run()).loss;
+    try T.expectEqual(@as(u64, 4), s.packs);
+    try T.expectApproxEqAbs(-before, after, 1e-4);
+    try T.expect(first != before);
+}
+
 test "partial targets differentiate only the paths to them" {
-    try parity(mlp, mlp_shapes, &.{3}, .strict, 0);
+    try parity(mlp, mlp_shapes, &.{3}, .strict, 2);
     try parity(mlp, mlp_shapes, &.{1}, .fma_allowed, 2);
-    try parity(structured, structured_shapes, &.{3}, .strict, 0);
+    try parity(structured, structured_shapes, &.{3}, .strict, 1);
 }
 
 test "training after the tape is destroyed matches eager training exactly" {
