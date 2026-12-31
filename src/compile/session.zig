@@ -1,11 +1,12 @@
 //! Runs a lowered Program on real tensors. `bind` does all the allocating;
 //! `run`, `train` and `input` never touch the heap.
 //!
-//! Ownership (guide 03, at whole-buffer granularity): the session retains
-//! every bound tensor, so no other handle can write to it while the session
-//! lives. A trainable tensor must be uniquely owned at `bind`, which means
-//! the recording tape has to be gone. Results carry an epoch and expire at
-//! the next run.
+//! Ownership (guide 03): the session retains every bound tensor, so no
+//! other handle can write to it while the session lives. Every handle on a
+//! trainable storage must be one of the ports, which means the recording
+//! tape has to be gone, and the ports on it must be provably disjoint, e.g.
+//! separate slices of one flat parameter buffer. Results carry an epoch and
+//! expire at the next run.
 const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
@@ -20,7 +21,7 @@ const Tensor = core.Tensor;
 const Program = program.Program;
 const ValueId = autograd.ValueId;
 
-pub const Error = error{ BadPort, Duplicate, Missing, Shape, NotContiguous, Shared, Aliased, BadTarget, NotReadable, Expired, Modified, NonFinite };
+pub const Error = error{ BadPort, Duplicate, Missing, Shape, NotContiguous, Shared, Aliased, BadTarget, NotReadable, Expired, Modified, NonFinite, NothingAccumulated };
 
 /// Supplies the tensor for one leaf of the recorded tape.
 pub const Port = struct { id: ValueId, t: Tensor };
@@ -38,20 +39,20 @@ pub const Result = struct {
     loss: f32,
 
     /// Dense gradient of a target, valid until the next run.
-    pub fn grad(r: Result, id: ValueId) Error![]const f32 {
+    pub fn grad(r: Result, id: ValueId) (Error || error{InvalidId})![]const f32 {
         const s = r.session;
         if (s.epoch != r.epoch) return error.Expired;
-        const k = @backingInt(id);
-        if (k >= s.p.values.len or !s.p.values[k].target) return error.BadTarget;
+        const k = try s.p.index(id);
+        if (!s.p.values[k].target) return error.BadTarget;
         return s.gradOf(k).?;
     }
 
     /// Dense value of a declared output (or the loss), valid until the next run.
-    pub fn value(r: Result, id: ValueId) Error![]const f32 {
+    pub fn value(r: Result, id: ValueId) (Error || error{InvalidId})![]const f32 {
         const s = r.session;
         if (s.epoch != r.epoch) return error.Expired;
-        const k = @backingInt(id);
-        if (k >= s.p.values.len or !s.p.values[k].output or s.p.values[k].kind == .view) return error.NotReadable;
+        const k = try s.p.index(id);
+        if (!s.p.values[k].output or s.p.values[k].kind == .view) return error.NotReadable;
         return s.stores[k].data;
     }
 };
@@ -64,9 +65,16 @@ pub const Session = struct {
     stores: []core.Storage,
     pins: []?core.Saved,
     ops: []rules.Op,
+    /// One running sum per target, for micro-batch accumulation.
+    sums: [][]f32,
+    /// Passes accumulated since the last `apply` or `zeroGrad`.
+    accumulated: usize = 0,
     epoch: u64 = 0,
     /// Set after `bind` to run large matmuls on workers. Results do not change.
     team: ?*gemm.Team = null,
+    /// Debugging aid: fill each buffer with NaN as soon as its derived
+    /// lifetime ends, so a read past it cannot pass unnoticed.
+    poison_dead: bool = false,
 
     /// `p` must outlive the session.
     pub fn bind(gpa: A, p: *const Program, ports: []const Port) !Session {
@@ -77,8 +85,8 @@ pub const Session = struct {
         const given = try a.alloc(?Tensor, n);
         @memset(given, null);
         for (ports) |port| {
-            const k = @backingInt(port.id);
-            if (k >= n or p.values[k].kind != .leaf) return error.BadPort;
+            const k = try p.index(port.id);
+            if (p.values[k].kind != .leaf) return error.BadPort;
             if (given[k] != null) return error.Duplicate;
             const l = try core.Layout.dense(port.t.dims());
             if (!l.sameShape(p.values[k].l)) return error.Shape;
@@ -88,10 +96,14 @@ pub const Session = struct {
         for (p.values, given, 0..) |v, g, k| {
             if (v.kind == .leaf and g == null) return error.Missing;
             if (!v.target) continue;
+            var handles: usize = 0;
             for (given, 0..) |other, j| if (other) |o| {
-                if (j != k and o.st == g.?.st) return error.Aliased;
+                if (o.st != g.?.st) continue;
+                handles += 1;
+                if (j != k and try g.?.relation(o) != .disjoint) return error.Aliased;
             };
-            if (g.?.st.refs != 1) return error.Shared;
+            // A handle outside the ports could still read or write.
+            if (g.?.st.refs != handles) return error.Shared;
         }
 
         const work = try a.alignedAlloc(f32, .fromByteUnits(program.alignment), p.workspace_len);
@@ -120,7 +132,12 @@ pub const Session = struct {
             }
             st.* = .{ .allocator = a, .data = data };
         }
-        return .{ .arena = arena, .p = p, .work = work, .stores = stores, .pins = pins, .ops = ops };
+        const sums = try a.alloc([]f32, p.targets.len);
+        for (sums, p.targets) |*sum, k| {
+            sum.* = try a.alloc(f32, p.values[k].count);
+            @memset(sum.*, 0);
+        }
+        return .{ .arena = arena, .p = p, .work = work, .stores = stores, .pins = pins, .ops = ops, .sums = sums };
     }
 
     /// Releases the bound tensors: parameters are uniquely owned again.
@@ -142,8 +159,8 @@ pub const Session = struct {
 
     /// Write access to a non-trainable leaf, e.g. to load the next batch.
     pub fn input(s: *Session, id: ValueId) ![]f32 {
-        const k = @backingInt(id);
-        if (k >= s.p.values.len or s.p.values[k].kind != .leaf or s.p.values[k].target) return error.BadPort;
+        const k = try s.p.index(id);
+        if (s.p.values[k].kind != .leaf or s.p.values[k].target) return error.BadPort;
         const pin = &s.pins[k].?;
         if (pin.t.st.version != pin.version) return error.Modified;
         try s.bump(pin.t.st);
@@ -152,8 +169,9 @@ pub const Session = struct {
 
     /// The class targets of a cross-entropy node, for the next batch.
     pub fn labels(s: *Session, loss: ValueId) ![]u32 {
+        const k = try s.p.index(loss);
         for (s.p.nodes, s.ops) |node, op| {
-            if (node.out == @backingInt(loss) and op == .softmax_ce) return op.softmax_ce;
+            if (node.out == k and op == .softmax_ce) return op.softmax_ce;
         }
         return error.BadPort;
     }
@@ -172,9 +190,10 @@ pub const Session = struct {
         s.epoch = try std.math.add(u64, s.epoch, 1);
         const scratch = std.mem.sliceAsBytes(s.work[s.p.scratch_at..]);
         var fba = std.heap.FixedBufferAllocator.init(scratch);
-        for (s.p.code) |instr| {
+        for (s.p.code, 1..) |instr, step| {
             fba.reset();
             try s.execute(fba.allocator(), instr);
+            if (s.poison_dead) s.poison(step);
         }
         var loss = std.math.nan(f32);
         if (s.p.loss) |l| {
@@ -184,25 +203,74 @@ pub const Session = struct {
         return .{ .session = s, .epoch = s.epoch, .loss = loss };
     }
 
-    /// One optimization step. Nothing is written unless the loss and every
-    /// gradient are finite.
+    /// One optimization step from a single pass. Nothing is written unless
+    /// the loss and every gradient are finite. Ignores anything accumulated.
     pub fn train(s: *Session, update: Update) !Result {
         const r = try s.run();
+        try s.finiteGrads();
+        try s.check(update);
+        try s.commit(update, .latest);
+        return r;
+    }
+
+    /// Runs one micro-batch and adds its gradients to the running sums.
+    /// A pass that fails leaves the sums as they were.
+    pub fn accumulate(s: *Session) !Result {
+        const r = try s.run();
+        try s.finiteGrads();
+        for (s.sums, s.p.targets) |sum, k| {
+            for (sum, s.gradOf(k).?) |*d, g| d.* += g;
+        }
+        s.accumulated += 1;
+        return r;
+    }
+
+    /// The accumulated sum for a target.
+    pub fn summed(s: *const Session, id: ValueId) ![]const f32 {
+        const k = try s.p.index(id);
+        for (s.p.targets, s.sums) |t, sum| if (t == k) return sum;
+        return error.BadTarget;
+    }
+
+    pub fn zeroGrad(s: *Session) void {
+        for (s.sums) |sum| @memset(sum, 0);
+        s.accumulated = 0;
+    }
+
+    /// Steps on the accumulated sum, then clears it. The sum is not divided
+    /// by the number of passes: scale the rate for a mean over micro-batches.
+    pub fn apply(s: *Session, update: Update) !void {
+        if (s.accumulated == 0) return error.NothingAccumulated;
+        for (s.sums) |sum| {
+            for (sum) |g| if (!std.math.isFinite(g)) return error.NonFinite;
+        }
+        try s.check(update);
+        try s.commit(update, .summed);
+        s.zeroGrad();
+    }
+
+    fn finiteGrads(s: *const Session) Error!void {
         for (s.p.targets) |k| {
             for (s.gradOf(k).?) |g| if (!std.math.isFinite(g)) return error.NonFinite;
         }
+    }
+
+    fn check(s: *const Session, update: Update) Error!void {
         switch (update) {
             .sgd => {},
             .adam => |opt| {
                 if (opt.m.len < s.p.targets.len) return error.Shape;
                 for (s.p.targets, 0..) |k, slot| if (opt.m[slot].len != s.p.values[k].count) return error.Shape;
-                opt.begin();
             },
         }
-        for (s.p.targets, 0..) |k, slot| {
+    }
+
+    fn commit(s: *Session, update: Update, from: enum { latest, summed }) !void {
+        if (update == .adam) update.adam.begin();
+        for (s.p.targets, s.sums, 0..) |k, sum, slot| {
             try s.bump(s.pins[k].?.t.st);
             const dst = s.stores[k].data;
-            const g = s.gradOf(k).?;
+            const g: []const f32 = if (from == .latest) s.gradOf(k).? else sum;
             switch (update) {
                 .sgd => |o| for (dst, g) |*w, gi| {
                     w.* += -o.lr * gi;
@@ -210,7 +278,15 @@ pub const Session = struct {
                 .adam => |opt| opt.apply(slot, dst, g),
             }
         }
-        return r;
+    }
+
+    fn poison(s: *Session, step: usize) void {
+        for (s.p.lifetimes) |l| {
+            if (l.end != step) continue;
+            const v = s.p.values[l.value];
+            const at = if (l.grad) v.grad_at.? else v.primal_at.?;
+            @memset(s.work[at..][0..v.count], std.math.nan(f32));
+        }
     }
 
     fn execute(s: *Session, scratch: A, instr: program.Instr) !void {

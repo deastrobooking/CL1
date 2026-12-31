@@ -28,7 +28,7 @@ fn accuracy(gpa: std.mem.Allocator, l1: Linear, l2: Linear, x: Tensor, y: []cons
     var tape = Tape.init(gpa);
     defer tape.deinit();
     tape.policy = .fma_allowed;
-    const out = tape.value(try logits(&tape, l1, l2, x, null, null));
+    const out = try tape.value(try logits(&tape, l1, l2, x, null, null));
     var hits: usize = 0;
     for (y, 0..) |want, i| {
         var best: u32 = 0;

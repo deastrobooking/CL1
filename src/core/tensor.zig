@@ -6,10 +6,11 @@
 //! place (`Storage.bump`), which is what `Saved.verify` relies on.
 const std = @import("std");
 const layout = @import("layout.zig");
+const alias = @import("alias.zig");
 
 pub const Layout = layout.Layout;
 pub const A = std.mem.Allocator;
-pub const Error = layout.Error || error{ Shared, Modified };
+pub const Error = layout.Error || error{ Shared, Modified, NonInjective };
 
 pub const Storage = struct {
     allocator: A,
@@ -92,6 +93,13 @@ pub const Tensor = struct {
         return t.view(try t.l.expand(try Layout.dense(shape)));
     }
 
+    /// How the elements of two handles relate. Separate storages are
+    /// always disjoint.
+    pub fn relation(a: Tensor, b: Tensor) Error!alias.Relation {
+        if (a.st != b.st) return .disjoint;
+        return alias.classify(a.l, b.l, a.st.data.len);
+    }
+
     pub fn get(t: Tensor, j: usize) Error!f32 {
         if (j >= try t.l.count()) return error.Bounds;
         return t.st.data[t.l.pos(j)];
@@ -121,8 +129,11 @@ pub const Tensor = struct {
         return dst;
     }
 
+    /// One element. Unlike `writable`, a strided view is fine as long as
+    /// no two logical indices name the same element.
     pub fn set(t: Tensor, j: usize, x: f32) Error!void {
-        if (t.st.refs != 1 or !try t.l.contiguous()) return error.Shared;
+        if (t.st.refs != 1) return error.Shared;
+        if (!try t.l.contiguous() and !try alias.injective(t.l, t.st.data.len)) return error.NonInjective;
         if (j >= try t.l.count()) return error.Bounds;
         try t.st.bump();
         t.st.data[t.l.pos(j)] = x;
@@ -168,7 +179,8 @@ test "reverse slice survives parent release" {
     x.deinit();
     defer v.deinit();
     try T.expectEqual(@as(f32, 3), try v.get(0));
-    try T.expectError(error.Shared, v.set(0, 7));
+    // Strided, so there is no dense span to hand out.
+    try T.expectError(error.Shared, v.writable());
     var y = try v.copy(alloc);
     defer y.deinit();
     try T.expectEqualSlices(f32, &.{ 3, 2, 1, 6, 5, 4 }, y.st.data);
@@ -254,4 +266,26 @@ test "empty and scalar tensors" {
     try T.expectEqual(@as(f32, 2), try big.get(5));
     try T.expectError(error.Shared, big.set(1, 7));
     try T.expectError(error.Shape, e.broadcast(&.{ 1, 3 }));
+}
+
+test "a unique strided view is writable per element, a broadcast one is not" {
+    var x = try Tensor.from(alloc, &.{ 2, 2 }, &.{ 1, 2, 3, 4 });
+    var t = x.permute2(0, 1) catch |e| {
+        x.deinit();
+        return e;
+    };
+    try T.expectError(error.Shared, t.set(1, 9)); // two owners
+    x.deinit();
+    defer t.deinit();
+    try t.set(1, 9);
+    try T.expectEqualSlices(f32, &.{ 1, 2, 9, 4 }, t.st.data);
+
+    var one = try Tensor.from(alloc, &.{1}, &.{5});
+    var wide = one.broadcast(&.{3}) catch |e| {
+        one.deinit();
+        return e;
+    };
+    one.deinit();
+    defer wide.deinit();
+    try T.expectError(error.NonInjective, wide.set(0, 1));
 }

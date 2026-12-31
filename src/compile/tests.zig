@@ -84,7 +84,7 @@ fn parity(build: Build, shapes: []const []const usize, pick: []const usize, poli
         tape.policy = policy;
         for (tensors[0..shapes.len], 0..) |t, i| ids[i] = try tape.leaf(t, std.mem.indexOfScalar(usize, pick, i) != null);
         const loss = try build(&tape, ids[0..shapes.len]);
-        eager_loss = try tape.value(loss).get(0);
+        eager_loss = try (try tape.value(loss)).get(0);
         var g = try tape.backward(alloc, loss);
         defer g.deinit();
         for (pick, 0..) |i, k| {
@@ -104,7 +104,8 @@ fn parity(build: Build, shapes: []const []const usize, pick: []const usize, poli
     var s = try Session.bind(counting.allocator(), &p, ports[0..shapes.len]);
     defer s.deinit();
     const allocations = counting.allocations;
-    for (0..2) |_| {
+    for ([_]bool{ false, true }) |audit| {
+        s.poison_dead = audit;
         @memset(s.work, std.math.nan(f32));
         const r = try s.run();
         try T.expectEqual(eager_loss, r.loss);
@@ -175,18 +176,18 @@ test "training after the tape is destroyed matches eager training exactly" {
         var first: f32 = 0;
         var last: f32 = 0;
         for (0..40) |step| {
+            var e: [6]ValueId = undefined;
             var g = blk: {
                 var tape = Tape.init(alloc);
                 defer tape.deinit();
                 tape.policy = policy;
-                var e: [6]ValueId = undefined;
                 for (eager, 0..) |t, i| e[i] = try tape.leaf(t, i >= 1 and i <= 4);
                 const loss = try mlp(&tape, &e);
                 break :blk try tape.backward(alloc, loss);
             };
             defer g.deinit();
             eopt.begin();
-            for (eager[1..5], 0..) |t, slot| try eopt.step(slot, t, g.get(ids[slot + 1]).?);
+            for (eager[1..5], 0..) |t, slot| try eopt.step(slot, t, g.get(e[slot + 1]).?);
             last = (try s.train(.{ .adam = &popt })).loss;
             if (step == 0) first = last;
             for (eager[1..5], planned[1..5]) |a, b| try T.expectEqualSlices(f32, a.st.data, b.st.data);
@@ -318,6 +319,147 @@ test "a worker team changes no bits" {
     var g = try tape.backward(alloc, try tape.mean(try tape.mul(h, h)));
     defer g.deinit();
     try T.expectEqualSlices(f32, w, g.get(v).?);
+}
+
+test "accumulated micro-batches step like the whole batch" {
+    // Mean loss over 4 rows, against two passes of 2 rows with half the rate.
+    const xs = [_]f32{ 1, 0.5, -1, 2, 0.25, -0.5, 1.5, 1 };
+    const ys = [_]f32{ 1, -1, 0.5, 2 };
+    var weights: [2]Tensor = undefined;
+    for (&weights) |*w| w.* = try Tensor.from(alloc, &.{ 2, 1 }, &.{ 0.25, -0.5 });
+    defer for (&weights) |*w| w.deinit();
+
+    var steps: [2][]const usize = .{ &.{4}, &.{ 2, 2 } };
+    for (&steps, &weights) |batches, w| {
+        var x = try Tensor.zeros(alloc, &.{ batches[0], 2 });
+        defer x.deinit();
+        var y = try Tensor.zeros(alloc, &.{ batches[0], 1 });
+        defer y.deinit();
+        var ids: [3]ValueId = undefined;
+        var p = lowered: {
+            var tape = Tape.init(alloc);
+            defer tape.deinit();
+            ids = .{ try tape.leaf(w, true), try tape.leaf(x, false), try tape.leaf(y, false) };
+            const loss = try layers.mse(&tape, try tape.matmul(ids[1], ids[0]), ids[2]);
+            break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[0..1] });
+        };
+        defer p.deinit();
+        var s = try Session.bind(alloc, &p, &.{ .{ .id = ids[0], .t = w }, .{ .id = ids[1], .t = x }, .{ .id = ids[2], .t = y } });
+        defer s.deinit();
+        const sgd = session.Update{ .sgd = .{ .lr = 0.5 / @as(f32, @floatFromInt(batches.len)) } };
+        try T.expectError(error.NothingAccumulated, s.apply(sgd));
+        var row: usize = 0;
+        for (batches) |n| {
+            @memcpy(try s.input(ids[1]), xs[row * 2 ..][0 .. n * 2]);
+            @memcpy(try s.input(ids[2]), ys[row..][0..n]);
+            _ = try s.accumulate();
+            row += n;
+        }
+        // A failing pass adds nothing.
+        const before = try alloc.dupe(f32, try s.summed(ids[0]));
+        defer alloc.free(before);
+        (try s.input(ids[1]))[0] = std.math.nan(f32);
+        try T.expectError(error.NonFinite, s.accumulate());
+        try T.expectEqualSlices(f32, before, try s.summed(ids[0]));
+        try s.apply(sgd);
+        try T.expectEqual(@as(usize, 0), s.accumulated);
+    }
+    for (weights[0].st.data, weights[1].st.data) |a, b| try T.expectApproxEqAbs(a, b, 1e-6);
+}
+
+test "ids from another recording are rejected by programs and sessions" {
+    var x = try Tensor.from(alloc, &.{2}, &.{ 1, 2 });
+    defer x.deinit();
+    var tape = Tape.init(alloc);
+    defer tape.deinit();
+    const old = try tape.leaf(x, true);
+    tape.reset();
+    const v = try tape.leaf(x, true);
+    const loss = try tape.sum(v);
+    try T.expectError(error.InvalidId, Program.lower(alloc, &tape, .{ .loss = loss, .targets = &.{old} }));
+    // A sealed recording still lowers.
+    try tape.seal();
+    var p = try Program.lower(alloc, &tape, .{ .loss = loss, .targets = &.{v} });
+    defer p.deinit();
+    tape.reset();
+    try T.expectError(error.InvalidId, Session.bind(alloc, &p, &.{.{ .id = old, .t = x }}));
+    var s = try Session.bind(alloc, &p, &.{.{ .id = v, .t = x }});
+    defer s.deinit();
+    const r = try s.run();
+    try T.expectError(error.InvalidId, r.grad(old));
+    try T.expectEqualSlices(f32, &.{ 1, 1 }, try r.grad(v));
+}
+
+test "disjoint slices of one flat buffer train like separate tensors" {
+    const init = [_]f32{ 0.25, -0.5, 0.75, 0.125, -0.25, 0.5, 0.1, -0.2 };
+    var x = try Tensor.from(alloc, &.{ 2, 3 }, &.{ 1, 0.5, -1, 2, 0.25, -0.5 });
+    defer x.deinit();
+    var flat = try Tensor.from(alloc, &.{8}, &init);
+    var w: Tensor = undefined;
+    var b: Tensor = undefined;
+    {
+        defer flat.deinit(); // the session needs every handle to be a port
+        var head = try flat.slice(0, 0, 6, 1);
+        defer head.deinit();
+        w = try head.reshape(&.{ 3, 2 });
+        errdefer w.deinit();
+        b = try flat.slice(0, 6, 2, 1);
+    }
+    defer w.deinit();
+    defer b.deinit();
+    var w2 = try Tensor.from(alloc, &.{ 3, 2 }, init[0..6]);
+    defer w2.deinit();
+    var b2 = try Tensor.from(alloc, &.{2}, init[6..]);
+    defer b2.deinit();
+
+    var trained: [2][2]Tensor = .{ .{ w, b }, .{ w2, b2 } };
+    for (&trained) |params| {
+        var ids: [3]ValueId = undefined;
+        var p = lowered: {
+            var tape = Tape.init(alloc);
+            defer tape.deinit();
+            ids = .{ try tape.leaf(x, false), try tape.leaf(params[0], true), try tape.leaf(params[1], true) };
+            const y = try tape.add(try tape.matmul(ids[0], ids[1]), ids[2]);
+            const loss = try tape.mean(try tape.mul(y, y));
+            break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[1..] });
+        };
+        defer p.deinit();
+        const ports = [_]Port{ .{ .id = ids[0], .t = x }, .{ .id = ids[1], .t = params[0] }, .{ .id = ids[2], .t = params[1] } };
+        {
+            // One handle too many on the parameter's storage.
+            var extra = try params[0].retain();
+            defer extra.deinit();
+            try T.expectError(error.Shared, Session.bind(alloc, &p, &ports));
+        }
+        var s = try Session.bind(alloc, &p, &ports);
+        defer s.deinit();
+        for (0..10) |_| _ = try s.train(.{ .sgd = .{ .lr = 0.1 } });
+    }
+    try T.expectEqualSlices(f32, w2.st.data, w.st.data[0..6]);
+    try T.expectEqualSlices(f32, b2.st.data, w.st.data[6..]);
+}
+
+test "overlapping trainable ports are rejected" {
+    var flat = try Tensor.from(alloc, &.{4}, &.{ 1, 2, 3, 4 });
+    var a: Tensor = undefined;
+    var b: Tensor = undefined;
+    {
+        defer flat.deinit();
+        a = try flat.slice(0, 0, 3, 1);
+        errdefer a.deinit();
+        b = try flat.slice(0, 1, 3, 1);
+    }
+    defer a.deinit();
+    defer b.deinit();
+    var ids: [2]ValueId = undefined;
+    var p = lowered: {
+        var tape = Tape.init(alloc);
+        defer tape.deinit();
+        ids = .{ try tape.leaf(a, true), try tape.leaf(b, true) };
+        break :lowered try Program.lower(alloc, &tape, .{ .loss = try tape.sum(try tape.mul(ids[0], ids[1])), .targets = &ids });
+    };
+    defer p.deinit();
+    try T.expectError(error.Aliased, Session.bind(alloc, &p, &.{ .{ .id = ids[0], .t = a }, .{ .id = ids[1], .t = b } }));
 }
 
 fn lifecycle(a: std.mem.Allocator) !void {

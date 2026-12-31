@@ -9,7 +9,7 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 138 tests: unified engine plus the five guide modules
+tools/zig build test                          # 151 tests: unified engine plus the five guide modules
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then an int8 weight check
@@ -32,6 +32,8 @@ var grads = step: {
 defer grads.deinit();
 try (cl1.nn.optim.Sgd{ .lr = 0.1 }).step(weights, grads.get(w).?);
 ```
+
+`tape.backwardTargets` returns gradients for chosen values only, `tape.seal` releases every payload no derivative needs, and `tape.reset` starts a new recording; ids from an earlier one are rejected. For micro-batches, `session.accumulate()` sums gradients and `session.apply()` steps on the sum.
 
 The tape pins every tensor it reads and records its version. `backward` refuses to run if any of them changed, and an optimizer cannot write to a parameter that a live tape still holds. Those two rules are the fix for the audit's first finding.
 
@@ -60,13 +62,13 @@ defer session.deinit();                       // parameters are yours again
 for (0..100) |_| _ = try session.train(.{ .sgd = .{ .lr = 0.1 } });
 ```
 
-While the session lives it owns every write: load the next batch with `session.input(id)` and new class labels with `session.labels(loss_id)`. Under `strict`, a program's results equal the eager tape's bit for bit.
+Parameters may be disjoint slices of one flat buffer, provided the ports are the only handles on it. While the session lives it owns every write: load the next batch with `session.input(id)` and new class labels with `session.labels(loss_id)`. Under `strict`, a program's results equal the eager tape's bit for bit.
 
 ## Layout
 
 | Path | Contents | Status |
 |---|---|---|
-| [src/core/](src/core/) | Signed strided layouts, storage, tensor handles, saved versions | Tested |
+| [src/core/](src/core/) | Signed strided layouts, alias classifier, storage, tensor handles, saved versions | Tested |
 | [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; Clifford product | Tested |
 | [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints; the derivative rules both paths share | Tested |
 | [src/compile/](src/compile/) | Lowers a tape to an immutable program; allocation-free session | Tested against the eager tape |
@@ -86,8 +88,8 @@ While the session lives it owns every write: load the next batch with `session.i
 |---|---|---|---|
 | 01 | [ZML_Tensor_Runtime.md](docs/ZML_Tensor_Runtime.md) | — | Yes: `src/core/` is its port |
 | — | [Zig_Engine_Source_Audit.md](docs/Zig_Engine_Source_Audit.md) | — | Yes: drives `src/autograd/` and the roadmap |
-| 02 | [Zig_Autograd_Tape.md](docs/Zig_Autograd_Tape.md) | `g02_tape.zig` | Mostly: gradient semantics and partial targets; no accumulate mode or tape reset |
-| 03 | [Zig_Storage_Ownership.md](docs/Zig_Storage_Ownership.md) | `g03_ownership.zig` | Partly: schedule-derived lifetimes, exclusive writes, expiring results |
+| 02 | [Zig_Autograd_Tape.md](docs/Zig_Autograd_Tape.md) | `g02_tape.zig` | Yes: `src/autograd/`, with accumulation also in `src/compile/` |
+| 03 | [Zig_Storage_Ownership.md](docs/Zig_Storage_Ownership.md) | `g03_ownership.zig` | Yes, except its ticket table: alias classifier, safe strided writes, schedule-derived lifetimes |
 | 04 | [Zig_Immutable_Execution_Plans.md](docs/Zig_Immutable_Execution_Plans.md) | `g04_plans.zig` | Yes: `src/compile/`; fuses matmul + bias + relu |
 | 05 | [Zig_CPU_Kernels.md](docs/Zig_CPU_Kernels.md) | `g05_kernels.zig` | Yes: `src/ops/gemm.zig` binds its engine and worker team |
 | 06 | [Zig_Training_Engine.md](docs/Zig_Training_Engine.md) | `g06_engine.zig` | Yes: `src/compile/` |

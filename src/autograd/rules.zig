@@ -3,20 +3,9 @@
 //! Eager recording (tape.zig) and planned execution (compile/) both call
 //! these two functions, so there is exactly one derivative rule per op.
 //!
-//! Operands are tensors because the kernels read layouts from them. A rule
-//! reads only the payloads named below; the planner relies on this list to
-//! decide when bytes may be reused, so change both together:
-//!
-//!   pull         reads
-//!   add, sub     nothing
-//!   mul          y if dx, x if dy
-//!   neg          nothing
-//!   relu, tanh   out
-//!   matmul       y if dx, x if dy
-//!   sum, view    nothing
-//!   geometric    x and y
-//!   softmax_ce   x
-//!   fake_quant   x
+//! Operands are tensors because the kernels read layouts from them. `reads`
+//! says which payloads `pull` loads. `Tape.seal` releases the rest and the
+//! planner reuses their bytes, so it must change together with `pull`.
 //!
 //! `Context.scratch` serves temporary copies (strided operands, transposes,
 //! packed panels). Allocations are freed before the call returns.
@@ -59,6 +48,21 @@ pub const Context = struct {
     /// Used by the packed matmul under `fma_allowed`; never changes results.
     team: ?*gemm.Team = null,
 };
+
+pub const Reads = struct { x: bool = false, y: bool = false, out: bool = false };
+
+/// Payloads `pull` loads when `dx` and `dy` are the derivatives wanted.
+pub fn reads(op: Op, dx: bool, dy: bool) Reads {
+    if (!dx and !dy) return .{};
+    return switch (op) {
+        .binary => |b| if (b == .mul) .{ .x = dy, .y = dx } else .{},
+        .matmul => .{ .x = dy, .y = dx },
+        .unary => |u| .{ .out = u != .neg },
+        .geometric => .{ .x = true, .y = true },
+        .softmax_ce, .fake_quant => .{ .x = true },
+        .sum, .view => .{},
+    };
+}
 
 /// Writes the dense logical result into `out`. Unary ops ignore `y`.
 /// Views share storage and are never evaluated.
@@ -103,14 +107,17 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
                         d[ly.pos(j)] += sgn * gj;
                     };
                 },
+                // Only the other operand is read, so the one being
+                // differentiated may already have been released.
                 .mul => {
-                    const p = try cpu.BinaryPlan.init(x, y);
-                    if (dx) |d| for (g, 0..) |gj, j| {
-                        d[lx.pos(j)] += gj * y.st.data[p.y.pos(j)];
-                    };
-                    if (dy) |d| for (g, 0..) |gj, j| {
-                        d[ly.pos(j)] += gj * x.st.data[p.x.pos(j)];
-                    };
+                    if (dx) |d| {
+                        const py = try y.l.expand(out.l);
+                        for (g, 0..) |gj, j| d[lx.pos(j)] += gj * y.st.data[py.pos(j)];
+                    }
+                    if (dy) |d| {
+                        const px = try x.l.expand(out.l);
+                        for (g, 0..) |gj, j| d[ly.pos(j)] += gj * x.st.data[px.pos(j)];
+                    }
                 },
             }
         },

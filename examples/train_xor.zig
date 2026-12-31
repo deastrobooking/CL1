@@ -39,7 +39,7 @@ pub fn main(init: std.process.Init) !void {
             const hidden = try tape.tanh(try Linear.forward(&tape, p1, try tape.leaf(x, false)));
             const pred = try Linear.forward(&tape, p2, hidden);
             const loss = try cl1.nn.layers.mse(&tape, pred, try tape.leaf(y, false));
-            loss_value = try tape.value(loss).get(0);
+            loss_value = try (try tape.value(loss)).get(0);
             break :step try tape.backward(gpa, loss);
         };
         defer grads.deinit();
@@ -55,7 +55,7 @@ pub fn main(init: std.process.Init) !void {
     const out = try Linear.forward(&tape, p2, try tape.tanh(try Linear.forward(&tape, p1, try tape.leaf(x, false))));
     std.debug.print("\n  x0 x1   target   prediction\n", .{});
     for (0..4) |i| {
-        std.debug.print("   {d}  {d}      {d}      {d:.4}\n", .{ try x.get(i * 2), try x.get(i * 2 + 1), try y.get(i), try tape.value(out).get(i) });
+        std.debug.print("   {d}  {d}      {d}      {d:.4}\n", .{ try x.get(i * 2), try x.get(i * 2 + 1), try y.get(i), try (try tape.value(out)).get(i) });
     }
     if (loss_value > 1e-2) return error.DidNotConverge;
 }

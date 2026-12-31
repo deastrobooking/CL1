@@ -85,7 +85,7 @@ test "linear regression recovers W and b from a noncontiguous input" {
             p = try lin.bind(&tape);
             const pred = try Linear.forward(&tape, p, try tape.leaf(x, false));
             const loss = try mse(&tape, pred, try tape.leaf(y, false));
-            last = try tape.value(loss).get(0);
+            last = try (try tape.value(loss)).get(0);
             break :step try tape.backward(alloc, loss);
         };
         defer g.deinit();

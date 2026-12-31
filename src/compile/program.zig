@@ -76,6 +76,15 @@ pub const Node = struct {
     out: u32,
 };
 
+/// The derived lifetime of one planned buffer, in instruction steps.
+pub const Lifetime = struct {
+    value: u32,
+    grad: bool,
+    birth: u32,
+    /// Exclusive: the bytes may be reused from this step on.
+    end: u32,
+};
+
 pub const Instr = union(enum) {
     eval: u32,
     /// matmul `node`, then add the dense row `bias`, then optionally relu,
@@ -90,9 +99,12 @@ pub const Program = struct {
     arena: std.heap.ArenaAllocator,
     policy: schema.NumericPolicy,
     loss: ?u32,
+    /// The recording the program was lowered from; ids are checked against it.
+    recording: u64,
     values: []Value,
     nodes: []Node,
     code: []Instr,
+    lifetimes: []Lifetime,
     targets: []u32,
     /// f32 elements a session must provide: planned buffers, then scratch.
     workspace_len: usize,
@@ -105,6 +117,12 @@ pub const Program = struct {
     pub fn deinit(p: *Program) void {
         p.arena.deinit();
         p.* = undefined;
+    }
+
+    /// The position of a recorded value, or `error.InvalidId`.
+    pub fn index(p: *const Program, id: ValueId) error{InvalidId}!u32 {
+        if (id.recording != p.recording or id.index >= p.values.len) return error.InvalidId;
+        return id.index;
     }
 
     pub fn lower(gpa: A, tape: *const Tape, opts: Options) !Program {
@@ -133,14 +151,15 @@ pub const Program = struct {
         @memset(live, false);
         var loss: ?u32 = null;
         if (opts.loss) |id| {
-            if (try tape.value(id).count() != 1) return error.NotScalar;
-            loss = @backingInt(id);
+            loss = try tape.index(id);
+            if (try tv[loss.?].l.count() != 1) return error.NotScalar;
             live[loss.?] = true;
             values[loss.?].output = true;
         } else if (opts.outputs.len == 0 or opts.targets.len != 0) return error.NoRoot;
         for (opts.outputs) |id| {
-            live[@backingInt(id)] = true;
-            values[@backingInt(id)].output = true;
+            const k = try tape.index(id);
+            live[k] = true;
+            values[k].output = true;
         }
         var i = tn.len;
         while (i > 0) {
@@ -155,7 +174,7 @@ pub const Program = struct {
         const path = try t.alloc(bool, tv.len);
         @memset(path, false);
         for (opts.targets, targets) |id, *slot| {
-            const k = @backingInt(id);
+            const k = try tape.index(id);
             if (!live[k] or !tv[k].requires or tv[k].constant or producer[k] != null) return error.BadTarget;
             if (values[k].target) return error.Duplicate;
             values[k].target = true;
@@ -182,23 +201,24 @@ pub const Program = struct {
         for (values, tv, 0..) |*v, src, k| {
             if (!live[k]) continue;
             v.root = @intCast(k);
-            v.count = try src.t.count();
-            v.l = try Layout.dense(src.t.dims());
+            v.count = try src.l.count();
+            v.l = try Layout.dense(src.l.dims());
             if (producer[k]) |p| {
                 v.kind = .computed;
                 if (nodes[p].op == .view) {
                     v.kind = .view;
                     v.root = values[nodes[p].in[0]].root;
                     // Node outputs are dense at origin 0; leaves may not be.
-                    v.l = src.t.l;
-                    v.l.origin -= tv[v.root].t.l.origin;
+                    v.l = src.l;
+                    v.l.origin -= tv[v.root].l.origin;
                 }
             } else {
-                if (!try src.t.l.contiguous()) return error.NotContiguous;
+                if (!try src.l.contiguous()) return error.NotContiguous;
                 if (src.constant) {
                     v.kind = .constant;
                     const c = try a.alloc(f32, v.count);
-                    for (c, 0..) |*dst, j| dst.* = src.t.st.data[src.t.l.pos(j)];
+                    const held = src.t.?; // `seal` keeps constants
+                    for (c, 0..) |*dst, j| dst.* = held.st.data[held.l.pos(j)];
                     v.data = c;
                 } else v.kind = .leaf;
             }
@@ -265,13 +285,16 @@ pub const Program = struct {
             }
         };
 
+        const lifetimes = try a.alloc(Lifetime, 2 * tv.len);
         var p = Program{
             .arena = arena,
             .policy = tape.policy,
+            .recording = tape.recording,
             .loss = loss,
             .values = values,
             .nodes = nodes,
             .code = code.items,
+            .lifetimes = lifetimes,
             .targets = targets,
             .workspace_len = 0,
             .scratch_at = 0,
@@ -333,12 +356,12 @@ pub const Program = struct {
                 const k = if (is_grad) value else s.p.values[value].root;
                 const v = s.p.values[k];
                 if (!is_grad and v.kind != .computed) return; // ports, constants, elided
-                const index = if (is_grad) &s.grad[k] else &s.primal[k];
-                if (index.*) |at| {
+                const slot = if (is_grad) &s.grad[k] else &s.primal[k];
+                if (slot.*) |at| {
                     s.items.items[at].end = @max(s.items.items[at].end, s.step + 1);
                     return;
                 }
-                index.* = @intCast(s.items.items.len);
+                slot.* = @intCast(s.items.items.len);
                 const bytes = try std.math.mul(usize, v.count, @sizeOf(f32));
                 try s.items.append(s.t, .{ .birth = s.step, .end = s.step + 1, .size = bytes, .alignment = alignment });
                 try s.owners.append(s.t, .{ .value = k, .grad = is_grad });
@@ -375,24 +398,10 @@ pub const Program = struct {
                     try life.touch(node.out, true);
                     if (dx) try life.touch(x, true);
                     if (dy) try life.touch(y, true);
-                    // The payload table at the top of autograd/rules.zig.
-                    switch (node.op) {
-                        .binary => |b| if (b == .mul) {
-                            if (dx) try life.touch(y, false);
-                            if (dy) try life.touch(x, false);
-                        },
-                        .matmul => {
-                            if (dx) try life.touch(y, false);
-                            if (dy) try life.touch(x, false);
-                        },
-                        .unary => |u| if (u != .neg) try life.touch(node.out, false),
-                        .geometric => {
-                            try life.touch(x, false);
-                            try life.touch(y, false);
-                        },
-                        .softmax_ce, .fake_quant => try life.touch(x, false),
-                        .sum, .view => {},
-                    }
+                    const need = rules.reads(node.op, dx, dy);
+                    if (need.x) try life.touch(x, false);
+                    if (need.y) try life.touch(y, false);
+                    if (need.out) try life.touch(node.out, false);
                 },
             }
             scratch = @max(scratch, try p.scratchFor(instr, path));
@@ -411,6 +420,10 @@ pub const Program = struct {
         var placement = try memory.plan(gpa, items.items, null);
         defer placement.deinit();
         try memory.verify(items.items, placement.offsets, placement.peak);
+        p.lifetimes = p.lifetimes[0..items.items.len];
+        for (p.lifetimes, owners.items, items.items) |*l, o, it| {
+            l.* = .{ .value = o.value, .grad = o.grad, .birth = it.birth, .end = it.end };
+        }
         for (owners.items, placement.offsets) |o, at| {
             const elems = at / @sizeOf(f32);
             if (o.grad) p.values[o.value].grad_at = elems else p.values[o.value].primal_at = elems;

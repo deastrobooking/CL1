@@ -9,6 +9,7 @@
 //!   memory    fixed-workspace planning
 //!   research  reference kernels that have not yet earned a registry entry
 pub const layout = @import("core/layout.zig");
+pub const alias = @import("core/alias.zig");
 pub const tensor = @import("core/tensor.zig");
 pub const schema = @import("ops/schema.zig");
 pub const cpu = @import("ops/cpu.zig");
