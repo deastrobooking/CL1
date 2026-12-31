@@ -1,0 +1,42 @@
+//! CL1: a native Zig engine for model training and predictable inference.
+//!
+//! Layering (each layer imports only the ones above it):
+//!   core      layout, storage, tensor handles
+//!   ops       semantic schema and CPU kernels
+//!   autograd  eager tape with logical gradients
+//!   nn        layers, losses, optimizers
+//!   memory    fixed-workspace planning
+//!   research  reference kernels that have not yet earned a registry entry
+pub const layout = @import("core/layout.zig");
+pub const tensor = @import("core/tensor.zig");
+pub const schema = @import("ops/schema.zig");
+pub const cpu = @import("ops/cpu.zig");
+pub const clifford = @import("ops/clifford.zig");
+pub const autograd = @import("autograd/tape.zig");
+pub const nn = struct {
+    pub const layers = @import("nn/layers.zig");
+    pub const optim = @import("nn/optim.zig");
+};
+pub const memory = struct {
+    pub const plan = @import("memory/plan.zig");
+};
+pub const research = struct {
+    pub const tensor_train = @import("research/tensor_train.zig");
+    pub const latent = @import("research/latent.zig");
+    pub const ssm = @import("research/ssm.zig");
+    pub const optical = @import("research/optical.zig");
+};
+
+pub const Layout = layout.Layout;
+pub const Tensor = tensor.Tensor;
+pub const Tape = autograd.Tape;
+pub const ValueId = autograd.ValueId;
+pub const Grads = autograd.Grads;
+
+test {
+    const std = @import("std");
+    std.testing.refAllDecls(@This());
+    std.testing.refAllDecls(nn);
+    std.testing.refAllDecls(memory);
+    std.testing.refAllDecls(research);
+}
