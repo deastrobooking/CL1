@@ -63,7 +63,7 @@ pub fn promote(a: DType, b: DType) error{DTypeMismatch}!DType {
 pub const NumericPolicy = enum(u8) {
     /// Separate multiply and add, reductions in logical index order.
     strict = 0,
-    /// Contracted multiply-add permitted. Not used by any kernel yet.
+    /// Contracted multiply-add permitted: matmul uses the packed engine.
     fma_allowed = 1,
 };
 pub const default_policy: NumericPolicy = .strict;
@@ -83,7 +83,7 @@ pub const registry = [_]Spec{
     .{ .id = .sub, .name = "sub", .family = .elementwise_binary, .arity = 2, .saves = .{} },
     .{ .id = .mul, .name = "mul", .family = .elementwise_binary, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
     .{ .id = .neg, .name = "neg", .family = .elementwise_unary, .arity = 1, .saves = .{} },
-    .{ .id = .relu, .name = "relu", .family = .elementwise_unary, .arity = 1, .saves = .{ .in0 = true } },
+    .{ .id = .relu, .name = "relu", .family = .elementwise_unary, .arity = 1, .saves = .{ .out = true } },
     .{ .id = .tanh, .name = "tanh", .family = .elementwise_unary, .arity = 1, .saves = .{ .out = true } },
     .{ .id = .matmul, .name = "matmul", .family = .matrix_product, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
     .{ .id = .sum, .name = "sum", .family = .reduction, .arity = 1, .saves = .{} },

@@ -9,7 +9,7 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 129 tests: unified engine plus the five guide modules
+tools/zig build test                          # 138 tests: unified engine plus the five guide modules
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then an int8 weight check
@@ -35,17 +35,45 @@ try (cl1.nn.optim.Sgd{ .lr = 0.1 }).step(weights, grads.get(w).?);
 
 The tape pins every tensor it reads and records its version. `backward` refuses to run if any of them changed, and an optimizer cannot write to a parameter that a live tape still holds. Those two rules are the fix for the audit's first finding.
 
+## A prepared program
+
+For repeated steps, record once and lower. The program is immutable, its workspace is planned ahead, and running it never allocates.
+
+```zig
+var w_id: cl1.ValueId = undefined;
+var x_id: cl1.ValueId = undefined;
+var t_id: cl1.ValueId = undefined;
+var program = lowered: {
+    var tape = cl1.Tape.init(gpa);
+    defer tape.deinit();                      // the program does not need it
+    w_id = try tape.leaf(weights, true);
+    x_id = try tape.leaf(inputs, false);
+    t_id = try tape.leaf(targets, false);
+    const loss = try cl1.nn.layers.mse(&tape, try tape.matmul(x_id, w_id), t_id);
+    break :lowered try cl1.Program.lower(gpa, &tape, .{ .loss = loss, .targets = &.{w_id} });
+};
+defer program.deinit();
+var session = try cl1.Session.bind(gpa, &program, &.{
+    .{ .id = w_id, .t = weights }, .{ .id = x_id, .t = inputs }, .{ .id = t_id, .t = targets },
+});
+defer session.deinit();                       // parameters are yours again
+for (0..100) |_| _ = try session.train(.{ .sgd = .{ .lr = 0.1 } });
+```
+
+While the session lives it owns every write: load the next batch with `session.input(id)` and new class labels with `session.labels(loss_id)`. Under `strict`, a program's results equal the eager tape's bit for bit.
+
 ## Layout
 
 | Path | Contents | Status |
 |---|---|---|
 | [src/core/](src/core/) | Signed strided layouts, storage, tensor handles, saved versions | Tested |
 | [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; Clifford product | Tested |
-| [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints | Tested |
+| [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints; the derivative rules both paths share | Tested |
+| [src/compile/](src/compile/) | Lowers a tape to an immutable program; allocation-free session | Tested against the eager tape |
 | [src/nn/](src/nn/) | Linear layer, MSE, SGD, Adam / AdamW | Tested |
 | [src/quant/](src/quant/) | Round-half-even quantizer, fake-quant, fixed-point requantize, int8 product | Tested against in-repo references only |
-| [src/guides/](src/guides/) | The five guide modules, verbatim apart from 0.17 ports | Tested; two are not yet unified with the engine |
-| [src/memory/](src/memory/) | Fixed-workspace planner and independent verifier | Tested, not yet wired to execution |
+| [src/guides/](src/guides/) | The five guide modules, verbatim apart from 0.17 ports | Tested; kept as references |
+| [src/memory/](src/memory/) | Fixed-workspace planner and independent verifier | Tested; places every program's buffers |
 | [src/research/](src/research/) | Tensor train, latent refinement, state-space scan, optical readout | Reference kernels, outside the tape |
 | [bench/](bench/) | Baseline harness | Runs |
 | [examples/](examples/) | XOR regression; three-class classifier with int8 check | Run |
@@ -58,11 +86,11 @@ The tape pins every tensor it reads and records its version. `backward` refuses 
 |---|---|---|---|
 | 01 | [ZML_Tensor_Runtime.md](docs/ZML_Tensor_Runtime.md) | — | Yes: `src/core/` is its port |
 | — | [Zig_Engine_Source_Audit.md](docs/Zig_Engine_Source_Audit.md) | — | Yes: drives `src/autograd/` and the roadmap |
-| 02 | [Zig_Autograd_Tape.md](docs/Zig_Autograd_Tape.md) | `g02_tape.zig` | Partly: same gradient semantics, different API |
-| 03 | [Zig_Storage_Ownership.md](docs/Zig_Storage_Ownership.md) | `g03_ownership.zig` | No |
-| 04 | [Zig_Immutable_Execution_Plans.md](docs/Zig_Immutable_Execution_Plans.md) | `g04_plans.zig` | No |
-| 05 | [Zig_CPU_Kernels.md](docs/Zig_CPU_Kernels.md) | `g05_kernels.zig` | Yes: `src/ops/gemm.zig` binds its engine |
-| 06 | [Zig_Training_Engine.md](docs/Zig_Training_Engine.md) | `g06_engine.zig` | No |
+| 02 | [Zig_Autograd_Tape.md](docs/Zig_Autograd_Tape.md) | `g02_tape.zig` | Mostly: gradient semantics and partial targets; no accumulate mode or tape reset |
+| 03 | [Zig_Storage_Ownership.md](docs/Zig_Storage_Ownership.md) | `g03_ownership.zig` | Partly: schedule-derived lifetimes, exclusive writes, expiring results |
+| 04 | [Zig_Immutable_Execution_Plans.md](docs/Zig_Immutable_Execution_Plans.md) | `g04_plans.zig` | Yes: `src/compile/`; fuses matmul + bias + relu |
+| 05 | [Zig_CPU_Kernels.md](docs/Zig_CPU_Kernels.md) | `g05_kernels.zig` | Yes: `src/ops/gemm.zig` binds its engine and worker team |
+| 06 | [Zig_Training_Engine.md](docs/Zig_Training_Engine.md) | `g06_engine.zig` | Yes: `src/compile/` |
 
 ## Porting note
 

@@ -14,13 +14,13 @@ The structured operations (Clifford, tensor train, scan) reuse the same layout, 
 | Guide | Design | Unified engine today | Gap |
 |---|---|---|---|
 | 01 Runtime | Layouts, views, ownership | `src/core/` | — |
-| 02 Tape | Logical gradients, epoch-checked ids, partial targets, replace/accumulate, atomic commit | `src/autograd/tape.zig`: logical gradients, version checks, fan-in, view adjoints | No partial targets, no accumulate mode, ids are not epoch-checked, tape is not reusable via `reset` |
-| 03 Ownership | Generational tickets, alias classification, schedule-derived lifetimes, session checks | `src/memory/plan.zig`: placement and an independent verifier | No handles, no alias classifier, lifetimes are supplied by hand |
-| 04 Plans | Graph → fused, scheduled, bound, allocation-free plan | Nothing | All of it |
-| 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`; used by `matmul` and its pullback under `fma_allowed` | Packs on every call (no cached packed weights); worker team not used; bias/ReLU epilogue not used |
-| 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | Nothing | All of it. This is the largest remaining integration |
+| 02 Tape | Logical gradients, epoch-checked ids, partial targets, replace/accumulate, atomic commit | `src/autograd/`: logical gradients, version checks, fan-in, view adjoints; partial targets in lowered programs | No accumulate mode, ids are not epoch-checked, no `reset` |
+| 03 Ownership | Generational tickets, alias classification, schedule-derived lifetimes, session checks | Lifetimes derived from the schedule; a session holds every bound tensor, parameters must be uniquely owned, results expire by epoch | Whole-buffer ownership only: no ticket table and no strided alias classifier |
+| 04 Plans | Graph → fused, scheduled, bound, allocation-free plan | `src/compile/`: dead-code elimination, matmul + bias (+ relu) fusion under `fma_allowed`, bound session | No `mul_add` fusion, no fusion under `strict` |
+| 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`: packed kernel, fused epilogue, optional worker team | Packs on every call (no cached packed weights); elementwise ops are not threaded |
+| 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | `src/compile/`, over all tape ops, with SGD and Adam / AdamW | — |
 
-Guide 06 is the destination: it already combines guides 02–05 in one file. The unified engine's eager tape allocates on every step and cannot run on an audio thread; guide 06's lowered session can.
+The unified engine's eager tape still allocates on every step. A `Session` does not allocate after `bind`, which is the path for a real-time thread; no audio-thread harness exists to prove the timing side.
 
 ## Built beyond the guides
 
@@ -49,6 +49,17 @@ Apple M3 Pro, Zig 0.17.1, ReleaseFast, `zig build bench` on 2026-12-31. The engi
 | MLP 64-256-16, batch 128, forward + backward, `strict` | 2.13 ms |
 | Same, `fma_allowed` | 0.44 ms (4.8x faster) |
 | Same, gradient payload | 368,648 bytes against 81,920 bytes of parameters |
+
+The same step lowered to a program (measured the same day):
+
+| Planned step, forward + backward | Result |
+|---|---|
+| `strict` | 2.09 ms |
+| `fma_allowed` | 0.41 ms |
+| `fma_allowed`, 4-lane team | 0.39 ms |
+| Workspace (values, gradients and scratch) | 844,160 bytes |
+
+Lowering barely changes speed at this size, because matmul dominates; what it buys is a fixed workspace and no allocation. The team helps little here because only the largest products pass the size threshold, which is a starting value and has not been tuned.
 
 Readings: the packed kernel closes a factor of 12 of the matmul gap on one thread. The 8-lane tile wins on this machine even though NEON registers hold 4 lanes, so the default tile is chosen by measurement. Gradient payload is 4.5x the parameters because intermediate gradients live until `Grads.deinit`.
 
@@ -90,8 +101,8 @@ Control flow in the tape (4.1), multithreaded determinism (4.3), audio publicati
 ## Suggested order
 
 1. **Outside-reference parity harness**: a script that writes golden inputs and outputs from PyTorch or tinygrad, and tests that load them. It is cheap, and everything after it gets checked for free.
-2. **Lower the unified tape to a guide-06 plan**: joint forward/backward schedule, verified workspace, allocation-free session. Brings guides 03, 04 and 06 into the engine in one step and removes per-step allocation.
-3. Bring guide 02's partial targets and accumulate mode into the unified tape.
+2. Gradient accumulation across micro-batches in a session (guide 02's accumulate mode).
+3. Cache packed frozen weights in a program, and tune the team threshold by measurement.
 4. Weight blob format with a fuzzed reader, then the freestanding int8 runtime for one MLP.
 5. LayerNorm, conv2d, attention, each behind the parity harness.
 6. Scan as a tape op (kernel and checkpointing already exist in `src/research/ssm.zig`).

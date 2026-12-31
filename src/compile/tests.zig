@@ -1,0 +1,343 @@
+//! The eager tape is the oracle: a lowered program must reproduce its values
+//! and gradients bit for bit, on poisoned memory, without allocating.
+const std = @import("std");
+const core = @import("../core/tensor.zig");
+const autograd = @import("../autograd/tape.zig");
+const layers = @import("../nn/layers.zig");
+const optim = @import("../nn/optim.zig");
+const program = @import("program.zig");
+const session = @import("session.zig");
+const schema = @import("../ops/schema.zig");
+const gemm = @import("../ops/gemm.zig");
+
+const Tensor = core.Tensor;
+const Tape = autograd.Tape;
+const ValueId = autograd.ValueId;
+const Program = program.Program;
+const Session = session.Session;
+const Port = session.Port;
+const T = std.testing;
+const alloc = T.allocator;
+
+fn filled(shape: []const usize, seed: usize) !Tensor {
+    const t = try Tensor.zeros(alloc, shape);
+    for (t.st.data, 0..) |*v, i| v.* = @as(f32, @floatFromInt((i * 7 + seed * 3) % 17)) * 0.125 - 1;
+    return t;
+}
+
+const Graph = struct { loss: ValueId, leaves: usize };
+const Build = *const fn (*Tape, []const ValueId) anyerror!ValueId;
+
+fn mlp(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[5,3], w1[3,9], b1[9], w2[9,4], b2[1,4], target[5,4] }
+    const xr = try t.reverse(v[0], 0);
+    const h = try t.relu(try t.add(try t.matmul(xr, v[1]), v[2]));
+    const y = try t.add(v[4], try t.matmul(h, v[3])); // bias on the left
+    return layers.mse(t, y, v[5]);
+}
+const mlp_shapes: []const []const usize = &.{ &.{ 5, 3 }, &.{ 3, 9 }, &.{9}, &.{ 9, 4 }, &.{ 1, 4 }, &.{ 5, 4 } };
+
+fn views(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[2,4], c[2,1] }: views of leaves and of computed values.
+    const tr = try t.permute2(v[0], 0, 1);
+    const s = try t.slice(tr, 0, 3, 2, -2);
+    const prod = try t.mul(s, try t.broadcast(v[1], &.{ 2, 2 }));
+    const sq = try t.mul(prod, prod); // one value in both slots
+    const flat = try t.reshape(sq, &.{4});
+    return t.sum(try t.tanh(try t.sub(try t.reverse(flat, 0), try t.neg(flat))));
+}
+const view_shapes: []const []const usize = &.{ &.{ 2, 4 }, &.{ 2, 1 } };
+
+fn structured(t: *Tape, v: []const ValueId) !ValueId {
+    // { a[2,8], b[2,8], x[2,3], w[3,3] }
+    const ab = try t.geometric(v[0], v[1]);
+    const sq = try t.geometric(ab, ab);
+    const logits = try t.matmul(try t.fakeQuant(try t.reverse(v[2], 1), .{ .scale = 0.25 }), v[3]);
+    const ce = try t.softmaxCrossEntropy(logits, &.{ 2, 0 });
+    return t.add(try t.mean(sq), ce);
+}
+const structured_shapes: []const []const usize = &.{ &.{ 2, 8 }, &.{ 2, 8 }, &.{ 2, 3 }, &.{ 3, 3 } };
+
+fn tied(t: *Tape, v: []const ValueId) !ValueId {
+    // { w[7,7] }: the same matrix in both slots, then again.
+    const ww = try t.matmul(v[0], v[0]);
+    return t.sum(try t.matmul(ww, try t.permute2(v[0], 0, 1)));
+}
+const tied_shapes: []const []const usize = &.{&.{ 7, 7 }};
+
+/// Records, lowers with the chosen targets, destroys the recording tape's
+/// claim on the tensors, and compares a planned run against the eager one.
+fn parity(build: Build, shapes: []const []const usize, pick: []const usize, policy: schema.NumericPolicy, fused: usize) !void {
+    var tensors: [8]Tensor = undefined;
+    for (shapes, 0..) |sh, i| tensors[i] = try filled(sh, i);
+    defer for (tensors[0..shapes.len]) |*t| t.deinit();
+
+    var ids: [8]ValueId = undefined;
+    var targets: [8]ValueId = undefined;
+    var want: [8][]f32 = undefined;
+    var got: usize = 0;
+    defer for (want[0..got]) |w| alloc.free(w);
+    var eager_loss: f32 = 0;
+    var p = lowered: {
+        var tape = Tape.init(alloc);
+        defer tape.deinit();
+        tape.policy = policy;
+        for (tensors[0..shapes.len], 0..) |t, i| ids[i] = try tape.leaf(t, std.mem.indexOfScalar(usize, pick, i) != null);
+        const loss = try build(&tape, ids[0..shapes.len]);
+        eager_loss = try tape.value(loss).get(0);
+        var g = try tape.backward(alloc, loss);
+        defer g.deinit();
+        for (pick, 0..) |i, k| {
+            targets[k] = ids[i];
+            want[k] = try alloc.dupe(f32, g.get(ids[i]).?);
+            got += 1;
+        }
+        break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = targets[0..pick.len] });
+    };
+    defer p.deinit();
+    try T.expectEqual(fused, p.fused);
+    try T.expect(p.peak_bytes >= p.lower_bound_bytes);
+
+    var ports: [8]Port = undefined;
+    for (tensors[0..shapes.len], 0..) |t, i| ports[i] = .{ .id = ids[i], .t = t };
+    var counting = T.FailingAllocator.init(alloc, .{});
+    var s = try Session.bind(counting.allocator(), &p, ports[0..shapes.len]);
+    defer s.deinit();
+    const allocations = counting.allocations;
+    for (0..2) |_| {
+        @memset(s.work, std.math.nan(f32));
+        const r = try s.run();
+        try T.expectEqual(eager_loss, r.loss);
+        for (targets[0..pick.len], want[0..pick.len]) |id, w| try T.expectEqualSlices(f32, w, try r.grad(id));
+    }
+    try T.expectEqual(allocations, counting.allocations);
+}
+
+test "strict programs equal the eager tape bit for bit" {
+    try parity(mlp, mlp_shapes, &.{ 1, 2, 3, 4 }, .strict, 0);
+    try parity(views, view_shapes, &.{ 0, 1 }, .strict, 0);
+    try parity(structured, structured_shapes, &.{ 0, 1, 2, 3 }, .strict, 0);
+    try parity(tied, tied_shapes, &.{0}, .strict, 0);
+}
+
+test "fma programs, with fused epilogues, equal the eager fma tape" {
+    try parity(mlp, mlp_shapes, &.{ 1, 2, 3, 4 }, .fma_allowed, 2);
+    try parity(views, view_shapes, &.{ 0, 1 }, .fma_allowed, 0);
+    try parity(structured, structured_shapes, &.{ 0, 1, 2, 3 }, .fma_allowed, 0);
+    try parity(tied, tied_shapes, &.{0}, .fma_allowed, 0);
+}
+
+test "partial targets differentiate only the paths to them" {
+    try parity(mlp, mlp_shapes, &.{3}, .strict, 0);
+    try parity(mlp, mlp_shapes, &.{1}, .fma_allowed, 2);
+    try parity(structured, structured_shapes, &.{3}, .strict, 0);
+}
+
+test "training after the tape is destroyed matches eager training exactly" {
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        var eager: [6]Tensor = undefined;
+        var planned: [6]Tensor = undefined;
+        for (mlp_shapes, 0..) |sh, i| {
+            eager[i] = try filled(sh, i);
+            planned[i] = try filled(sh, i);
+        }
+        defer for (&eager, &planned) |*a, *b| {
+            a.deinit();
+            b.deinit();
+        };
+        var eopt = try optim.Adam.init(alloc, eager[1..5], 0.01);
+        defer eopt.deinit();
+        var popt = try optim.Adam.init(alloc, planned[1..5], 0.01);
+        defer popt.deinit();
+
+        var ids: [6]ValueId = undefined;
+        var p = lowered: {
+            var tape = Tape.init(alloc);
+            defer tape.deinit();
+            tape.policy = policy;
+            for (planned, 0..) |t, i| ids[i] = try tape.leaf(t, i >= 1 and i <= 4);
+            const loss = try mlp(&tape, &ids);
+            // Held by the tape: the session must refuse to write to them.
+            var early = try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[1..5] });
+            defer early.deinit();
+            var ports: [6]Port = undefined;
+            for (&ports, ids, planned) |*port, id, t| port.* = .{ .id = id, .t = t };
+            try T.expectError(error.Shared, Session.bind(alloc, &early, &ports));
+            break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[1..5] });
+        };
+        defer p.deinit();
+        var ports: [6]Port = undefined;
+        for (&ports, ids, planned) |*port, id, t| port.* = .{ .id = id, .t = t };
+        var s = try Session.bind(alloc, &p, &ports);
+        defer s.deinit();
+        try T.expectError(error.Shared, planned[1].set(0, 0));
+
+        var first: f32 = 0;
+        var last: f32 = 0;
+        for (0..40) |step| {
+            var g = blk: {
+                var tape = Tape.init(alloc);
+                defer tape.deinit();
+                tape.policy = policy;
+                var e: [6]ValueId = undefined;
+                for (eager, 0..) |t, i| e[i] = try tape.leaf(t, i >= 1 and i <= 4);
+                const loss = try mlp(&tape, &e);
+                break :blk try tape.backward(alloc, loss);
+            };
+            defer g.deinit();
+            eopt.begin();
+            for (eager[1..5], 0..) |t, slot| try eopt.step(slot, t, g.get(ids[slot + 1]).?);
+            last = (try s.train(.{ .adam = &popt })).loss;
+            if (step == 0) first = last;
+            for (eager[1..5], planned[1..5]) |a, b| try T.expectEqualSlices(f32, a.st.data, b.st.data);
+        }
+        try T.expect(last < first);
+    }
+}
+
+test "session owns the write path: inputs, labels, expiry and bad updates" {
+    var x = try Tensor.from(alloc, &.{ 2, 2 }, &.{ 1, 0, 0, 1 });
+    defer x.deinit();
+    var w = try Tensor.from(alloc, &.{ 2, 2 }, &.{ 0, 0, 0, 0 });
+    defer w.deinit();
+    var ids: [2]ValueId = undefined;
+    var loss: ValueId = undefined;
+    var p = lowered: {
+        var tape = Tape.init(alloc);
+        defer tape.deinit();
+        ids = .{ try tape.leaf(x, false), try tape.leaf(w, true) };
+        loss = try tape.softmaxCrossEntropy(try tape.matmul(ids[0], ids[1]), &.{ 0, 1 });
+        break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[1..] });
+    };
+    defer p.deinit();
+    try T.expectError(error.Missing, Session.bind(alloc, &p, &.{.{ .id = ids[0], .t = x }}));
+    try T.expectError(error.Aliased, Session.bind(alloc, &p, &.{ .{ .id = ids[0], .t = w }, .{ .id = ids[1], .t = w } }));
+    var s = try Session.bind(alloc, &p, &.{ .{ .id = ids[0], .t = x }, .{ .id = ids[1], .t = w } });
+    defer s.deinit();
+
+    const a = try s.run();
+    try T.expectApproxEqAbs(@as(f32, @log(2.0)), a.loss, 1e-6);
+    const before = (try a.grad(ids[1]))[0];
+    (try s.labels(loss))[0] = 1;
+    const b = try s.run();
+    try T.expectError(error.Expired, a.grad(ids[1]));
+    try T.expect((try b.grad(ids[1]))[0] != before);
+    try T.expectError(error.BadTarget, b.grad(ids[0]));
+    try T.expectError(error.BadPort, s.input(ids[1])); // parameters are the optimizer's
+
+    (try s.input(ids[0]))[0] = std.math.inf(f32);
+    try T.expectError(error.NonFinite, s.train(.{ .sgd = .{ .lr = 1 } }));
+    try T.expectEqualSlices(f32, &.{ 0, 0, 0, 0 }, w.st.data);
+    (try s.input(ids[0]))[0] = 1;
+    (try s.labels(loss))[0] = 9;
+    try T.expectError(error.Bounds, s.train(.{ .sgd = .{ .lr = 1 } }));
+    (try s.labels(loss))[0] = 0;
+    _ = try s.train(.{ .sgd = .{ .lr = 1 } });
+    try T.expect(w.st.data[0] > 0);
+}
+
+test "forward-only program with fused output, and lowering rejections" {
+    var x = try Tensor.from(alloc, &.{ 1, 2 }, &.{ 1, -1 });
+    defer x.deinit();
+    var w = try Tensor.from(alloc, &.{ 2, 2 }, &.{ 1, 2, 3, 4 });
+    defer w.deinit();
+    var b = try Tensor.from(alloc, &.{2}, &.{ 3, 1 });
+    defer b.deinit();
+    var tape = Tape.init(alloc);
+    var held = true;
+    defer if (held) tape.deinit();
+    tape.policy = .fma_allowed;
+    const vx = try tape.leaf(x, false);
+    const vw = try tape.leaf(w, true);
+    const vb = try tape.leaf(b, true);
+    const y = try tape.relu(try tape.add(try tape.matmul(vx, vw), vb));
+    const loss = try tape.sum(y);
+    const dead = try tape.leaf(b, true);
+    try T.expectError(error.NotScalar, Program.lower(alloc, &tape, .{ .loss = y }));
+    try T.expectError(error.NoRoot, Program.lower(alloc, &tape, .{}));
+    try T.expectError(error.BadTarget, Program.lower(alloc, &tape, .{ .loss = loss, .targets = &.{dead} }));
+    try T.expectError(error.BadTarget, Program.lower(alloc, &tape, .{ .loss = loss, .targets = &.{y} }));
+    try T.expectError(error.Duplicate, Program.lower(alloc, &tape, .{ .loss = loss, .targets = &.{ vw, vw } }));
+
+    var p = try Program.lower(alloc, &tape, .{ .outputs = &.{y} });
+    defer p.deinit();
+    tape.deinit();
+    held = false;
+    try T.expectEqual(@as(usize, 1), p.code.len); // matmul, bias and relu in one
+    try T.expectEqual(@as(usize, 2 * @sizeOf(f32)), p.peak_bytes);
+    var s = try Session.bind(alloc, &p, &.{ .{ .id = vx, .t = x }, .{ .id = vw, .t = w }, .{ .id = vb, .t = b } });
+    defer s.deinit();
+    const r = try s.run();
+    try T.expectEqualSlices(f32, &.{ 1, 0 }, try r.value(y));
+}
+
+test "a worker team changes no bits" {
+    const shapes: []const []const usize = &.{ &.{ 96, 64 }, &.{ 64, 72 }, &.{72} };
+    var tensors: [3]Tensor = undefined;
+    for (shapes, 0..) |sh, i| tensors[i] = try filled(sh, i);
+    defer for (&tensors) |*t| t.deinit();
+    comptime std.debug.assert(96 * 64 * 72 >= gemm.team_threshold);
+
+    var team: gemm.Team = undefined;
+    try team.start(T.io, 4);
+    defer team.deinit();
+
+    var ids: [3]ValueId = undefined;
+    var p = lowered: {
+        var tape = Tape.init(alloc);
+        defer tape.deinit();
+        tape.policy = .fma_allowed;
+        for (tensors, 0..) |t, i| ids[i] = try tape.leaf(t, i != 0);
+        const h = try tape.relu(try tape.add(try tape.matmul(ids[0], ids[1]), ids[2]));
+        const loss = try tape.mean(try tape.mul(h, h));
+        break :lowered try Program.lower(alloc, &tape, .{ .loss = loss, .targets = ids[1..] });
+    };
+    defer p.deinit();
+    var s = try Session.bind(alloc, &p, &.{ .{ .id = ids[0], .t = tensors[0] }, .{ .id = ids[1], .t = tensors[1] }, .{ .id = ids[2], .t = tensors[2] } });
+    defer s.deinit();
+
+    const serial = try s.run();
+    const loss = serial.loss;
+    const w = try alloc.dupe(f32, try serial.grad(ids[1]));
+    defer alloc.free(w);
+    s.team = &team;
+    for (0..8) |_| {
+        const r = try s.run();
+        try T.expectEqual(loss, r.loss);
+        try T.expectEqualSlices(f32, w, try r.grad(ids[1]));
+    }
+    // The eager tape takes the same team.
+    var tape = Tape.init(alloc);
+    defer tape.deinit();
+    tape.policy = .fma_allowed;
+    tape.team = &team;
+    const x = try tape.leaf(tensors[0], false);
+    const v = try tape.leaf(tensors[1], true);
+    const b = try tape.leaf(tensors[2], false);
+    const h = try tape.relu(try tape.add(try tape.matmul(x, v), b));
+    var g = try tape.backward(alloc, try tape.mean(try tape.mul(h, h)));
+    defer g.deinit();
+    try T.expectEqualSlices(f32, w, g.get(v).?);
+}
+
+fn lifecycle(a: std.mem.Allocator) !void {
+    var x = try Tensor.from(a, &.{ 2, 2 }, &.{ 1, 2, 3, 4 });
+    defer x.deinit();
+    var ids: [1]ValueId = undefined;
+    var p = lowered: {
+        var tape = Tape.init(a);
+        defer tape.deinit();
+        ids[0] = try tape.leaf(x, true);
+        const logits = try tape.matmul(ids[0], try tape.constant(&.{ 2, 2 }, &.{ 1, 0, 0, 1 }));
+        const loss = try tape.softmaxCrossEntropy(logits, &.{ 0, 1 });
+        break :lowered try Program.lower(a, &tape, .{ .loss = loss, .targets = &ids });
+    };
+    defer p.deinit();
+    var s = try Session.bind(a, &p, &.{.{ .id = ids[0], .t = x }});
+    defer s.deinit();
+    _ = try s.run();
+}
+
+test "lower and bind unwind on every allocation failure" {
+    try T.checkAllAllocationFailures(alloc, lifecycle, .{});
+}

@@ -1,8 +1,8 @@
 //! Three-class classifier on synthetic 2-D clusters, then an int8 check.
 //! Run: zig build classify
 //!
-//! Exercises the pieces added from the kernel notes: fused softmax
-//! cross-entropy, AdamW, the packed FMA matmul, and the shared quantizer.
+//! Exercises lowering to a prepared program, fused softmax cross-entropy,
+//! AdamW, the packed FMA matmul, and the shared quantizer.
 const std = @import("std");
 const cl1 = @import("cl1");
 
@@ -14,11 +14,13 @@ const quant = cl1.quant;
 const n = 300;
 const classes = 3;
 
-fn logits(tape: *Tape, l1: Linear, l2: Linear, x: Tensor, ids: ?*[4]cl1.ValueId) !cl1.ValueId {
+fn logits(tape: *Tape, l1: Linear, l2: Linear, x: Tensor, ids: ?*[4]cl1.ValueId, xid: ?*cl1.ValueId) !cl1.ValueId {
     const p1 = try l1.bind(tape);
     const p2 = try l2.bind(tape);
     if (ids) |out| out.* = .{ p1.w, p1.b, p2.w, p2.b };
-    const hidden = try tape.relu(try Linear.forward(tape, p1, try tape.leaf(x, false)));
+    const input = try tape.leaf(x, false);
+    if (xid) |out| out.* = input;
+    const hidden = try tape.relu(try Linear.forward(tape, p1, input));
     return Linear.forward(tape, p2, hidden);
 }
 
@@ -26,7 +28,7 @@ fn accuracy(gpa: std.mem.Allocator, l1: Linear, l2: Linear, x: Tensor, y: []cons
     var tape = Tape.init(gpa);
     defer tape.deinit();
     tape.policy = .fma_allowed;
-    const out = tape.value(try logits(&tape, l1, l2, x, null));
+    const out = tape.value(try logits(&tape, l1, l2, x, null, null));
     var hits: usize = 0;
     for (y, 0..) |want, i| {
         var best: u32 = 0;
@@ -74,22 +76,35 @@ pub fn main(init: std.process.Init) !void {
     defer opt.deinit();
     opt.weight_decay = 1e-3;
 
-    for (0..201) |epoch| {
-        var ids: [4]cl1.ValueId = undefined;
-        var loss_value: f32 = 0;
-        var grads = step: {
-            var tape = Tape.init(gpa);
-            defer tape.deinit();
-            tape.policy = .fma_allowed;
-            const loss = try tape.softmaxCrossEntropy(try logits(&tape, l1, l2, x, &ids), &y);
-            loss_value = try tape.value(loss).get(0);
-            break :step try tape.backward(gpa, loss);
-        };
-        defer grads.deinit();
-        opt.begin();
-        for (params, ids, 0..) |p, id, slot| try opt.step(slot, p, grads.get(id).?);
-        if (epoch % 50 == 0) std.debug.print("epoch {d:>3}  loss {d:.4}\n", .{ epoch, loss_value });
+    // Record the step once, lower it, and drop the tape. Every later step
+    // replays the same program on the same memory.
+    var ids: [4]cl1.ValueId = undefined;
+    var xid: cl1.ValueId = undefined;
+    var program = lowered: {
+        var tape = Tape.init(gpa);
+        defer tape.deinit();
+        tape.policy = .fma_allowed;
+        const out = try logits(&tape, l1, l2, x, &ids, &xid);
+        const loss = try tape.softmaxCrossEntropy(out, &y);
+        break :lowered try cl1.Program.lower(gpa, &tape, .{ .loss = loss, .targets = &ids });
+    };
+    defer program.deinit();
+    {
+        // The session holds the parameters until the end of this block.
+        var session = try cl1.Session.bind(gpa, &program, &.{
+            .{ .id = xid, .t = x },
+            .{ .id = ids[0], .t = l1.w },
+            .{ .id = ids[1], .t = l1.b },
+            .{ .id = ids[2], .t = l2.w },
+            .{ .id = ids[3], .t = l2.b },
+        });
+        defer session.deinit();
+        for (0..201) |epoch| {
+            const r = try session.train(.{ .adam = &opt });
+            if (epoch % 50 == 0) std.debug.print("epoch {d:>3}  loss {d:.4}\n", .{ epoch, r.loss });
+        }
     }
+    std.debug.print("program: {d} instructions, {d} fused, {d} bytes planned\n", .{ program.code.len, program.fused, program.peak_bytes });
 
     const float_acc = try accuracy(gpa, l1, l2, x, &y);
     const p1 = try quantizeInPlace(l1.w);

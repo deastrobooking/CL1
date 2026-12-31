@@ -188,6 +188,26 @@ pub fn matmul(x: Tensor, y: Tensor, dst: []f32) Error!void {
     }
 }
 
+/// Accumulating pullback of c = x y under `strict`.
+pub fn matmulPull(x: Tensor, y: Tensor, g: []const f32, dx: ?[]f32, dy: ?[]f32) Error!void {
+    const sh = try matmulShape(x, y);
+    if (dx) |d| {
+        // dA[i,p] += sum_j G[i,j] B[p,j]
+        for (0..sh.m) |i| for (0..sh.k) |p| {
+            var acc: f32 = 0;
+            for (0..sh.n) |j| acc += g[i * sh.n + j] * y.st.data[at2(y.l, p, j)];
+            d[i * sh.k + p] += acc;
+        };
+    }
+    if (dy) |d| {
+        // dB[p,j] += sum_i A[i,p] G[i,j]
+        for (0..sh.m) |i| for (0..sh.k) |p| {
+            const a = x.st.data[at2(x.l, i, p)];
+            for (0..sh.n) |j| d[p * sh.n + j] += a * g[i * sh.n + j];
+        };
+    }
+}
+
 /// Row-major elements of a tensor: borrowed when the layout is already
 /// dense, otherwise an explicit packed copy the caller must free.
 pub const Dense = struct {
@@ -207,18 +227,18 @@ pub const Dense = struct {
 
 /// Packed FMA product (guide 05). Only legal under `fma_allowed`: results
 /// differ from `matmul` in the last bits. Strided operands are packed first.
-pub fn matmulFast(gpa: std.mem.Allocator, x: Tensor, y: Tensor, dst: []f32) !void {
+pub fn matmulFast(gpa: std.mem.Allocator, team: ?*gemm.Team, x: Tensor, y: Tensor, dst: []f32) !void {
     const sh = try matmulShape(x, y);
     const a = try Dense.of(gpa, x);
     defer a.deinit(gpa);
     const b = try Dense.of(gpa, y);
     defer b.deinit(gpa);
-    try gemm.mul(gpa, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, b.data, dst, false);
+    try gemm.mul(gpa, team, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, b.data, dst, false);
 }
 
 /// Accumulating pullback of c = x y under `fma_allowed`:
 /// dx += g y^T and dy += x^T g, each as one packed product.
-pub fn matmulPullFast(gpa: std.mem.Allocator, x: Tensor, y: Tensor, g: []const f32, dx: ?[]f32, dy: ?[]f32) !void {
+pub fn matmulPullFast(gpa: std.mem.Allocator, team: ?*gemm.Team, x: Tensor, y: Tensor, g: []const f32, dx: ?[]f32, dy: ?[]f32) !void {
     const sh = try matmulShape(x, y);
     if (dx) |d| {
         const b = try Dense.of(gpa, y);
@@ -226,7 +246,7 @@ pub fn matmulPullFast(gpa: std.mem.Allocator, x: Tensor, y: Tensor, g: []const f
         const bt = try gpa.alloc(f32, b.data.len);
         defer gpa.free(bt);
         gemm.transpose(b.data, sh.k, sh.n, bt);
-        try gemm.mul(gpa, .{ .m = sh.m, .k = sh.n, .n = sh.k }, g, bt, d, true);
+        try gemm.mul(gpa, team, .{ .m = sh.m, .k = sh.n, .n = sh.k }, g, bt, d, true);
     }
     if (dy) |d| {
         const a = try Dense.of(gpa, x);
@@ -234,7 +254,7 @@ pub fn matmulPullFast(gpa: std.mem.Allocator, x: Tensor, y: Tensor, g: []const f
         const at = try gpa.alloc(f32, a.data.len);
         defer gpa.free(at);
         gemm.transpose(a.data, sh.m, sh.k, at);
-        try gemm.mul(gpa, .{ .m = sh.k, .k = sh.m, .n = sh.n }, at, g, d, true);
+        try gemm.mul(gpa, team, .{ .m = sh.k, .k = sh.m, .n = sh.n }, at, g, d, true);
     }
 }
 
@@ -390,12 +410,12 @@ test "packed matmul and its pullback track the strict kernels on strided operand
     var want: [99]f32 = undefined;
     var got: [99]f32 = undefined;
     try matmul(ar, bt, &want);
-    try matmulFast(alloc, ar, bt, &got);
+    try matmulFast(alloc, null, ar, bt, &got);
     for (want, got) |w, g| try T.expectApproxEqAbs(w, g, 1e-4 * @max(1, @abs(w)));
     // Pullback against the definition, with g = want as the cotangent.
     var dx: [180]f32 = @splat(1);
     var dy: [220]f32 = @splat(-1);
-    try matmulPullFast(alloc, ar, bt, &want, &dx, &dy);
+    try matmulPullFast(alloc, null, ar, bt, &want, &dx, &dy);
     var arp = try ar.copy(alloc);
     defer arp.deinit();
     var btp = try bt.copy(alloc);

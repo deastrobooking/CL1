@@ -114,6 +114,45 @@ const Train = struct {
     }
 };
 
+const Planned = struct {
+    s: *cl1.Session,
+    fn run(c: Planned) !void {
+        std.mem.doNotOptimizeAway((try c.s.run()).loss);
+    }
+};
+
+/// The Train graph lowered once, then replayed with and without workers.
+fn planned(gpa: std.mem.Allocator, tensors: [4]Tensor) !void {
+    var team: cl1.gemm.Team = undefined;
+    try team.start(io, 4);
+    defer team.deinit();
+    for ([_]cl1.schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        var ids: [4]cl1.ValueId = undefined;
+        var program = lowered: {
+            var tape = Tape.init(gpa);
+            defer tape.deinit();
+            tape.policy = policy;
+            for (tensors, 0..) |t, i| ids[i] = try tape.leaf(t, i == 1 or i == 2);
+            const h = try tape.tanh(try tape.matmul(ids[0], ids[1]));
+            const loss = try cl1.nn.layers.mse(&tape, try tape.matmul(h, ids[2]), ids[3]);
+            break :lowered try cl1.Program.lower(gpa, &tape, .{ .loss = loss, .targets = ids[1..3] });
+        };
+        defer program.deinit();
+        var ports: [4]cl1.compile.session.Port = undefined;
+        for (&ports, ids, tensors) |*port, id, t| port.* = .{ .id = id, .t = t };
+        var s = try cl1.Session.bind(gpa, &program, &ports);
+        defer s.deinit();
+        const one = try best(9, Planned{ .s = &s }, Planned.run);
+        std.debug.print("  planned, {s:<11}          {d:>9.3} ms\n", .{ @tagName(policy), one / 1e6 });
+        if (policy == .fma_allowed) {
+            s.team = &team;
+            const four = try best(9, Planned{ .s = &s }, Planned.run);
+            std.debug.print("  planned, fma, 4 lanes        {d:>9.3} ms\n", .{four / 1e6});
+            std.debug.print("  planned workspace            {d:>9} bytes\n", .{program.workspace_len * 4});
+        }
+    }
+}
+
 pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     io = init.io;
@@ -210,5 +249,6 @@ pub fn main(init: std.process.Init) !void {
     tc.policy = .fma_allowed;
     const tfast = try best(9, tc, Train.run);
     std.debug.print("  forward + backward, fma      {d:>9.3} ms  ({d:.1}x faster)\n", .{ tfast / 1e6, tb / tfast });
-    std.debug.print("  gradient payload             {d:>9} bytes  (parameters: {d} bytes)\n", .{ grad_bytes, (64 * 256 + 256 * 16) * 4 });
+    try planned(gpa, .{ x, w1, w2, t });
+    std.debug.print("  eager gradient payload       {d:>9} bytes  (parameters: {d} bytes)\n", .{ grad_bytes, (64 * 256 + 256 * 16) * 4 });
 }

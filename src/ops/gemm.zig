@@ -13,24 +13,48 @@ pub const Narrow = g05.Narrow; // 4 lanes: one NEON / SSE register
 pub const Mid = g05.Mid; // 8 lanes: AVX2
 pub const Wide = g05.Wide; // 16 lanes: AVX-512
 
+/// Persistent workers (guide 05). Lanes take disjoint row ranges, so a
+/// product is bit-identical at any thread count. One submitting thread.
+pub const Team = g05.Team;
+
+/// Below this many multiply-adds, waking the team costs more than it saves.
+/// A starting value, not a tuned one.
+pub const team_threshold = 1 << 18;
+
+fn dispatch(team: ?*Team, job: *const g05.Job) void {
+    const s = job.s;
+    if (team) |t| if (s.m * s.k * s.n >= team_threshold) return t.run(job);
+    job.run();
+}
+
 /// Default tile. Chosen by measurement, not by native register width: on an
 /// Apple M3 (128-bit NEON) the 8-lane tile reaches about 80 GFLOP/s against
 /// 35-55 for the 4- and 16-lane tiles. Re-measure with `zig build bench`
 /// before changing it for another target.
 pub const Kernel = Mid;
 
-/// c[m,n] (+)= a[m,k] b[k,n], all dense row-major. Packs b on every call,
-/// which is the eager-mode cost; a prepared plan would keep the packed copy.
-pub fn mulWith(comptime E: type, gpa: A, s: Shape, a: []const f32, b: []const f32, c: []f32, accumulate: bool) !void {
+fn product(comptime E: type, gpa: A, team: ?*Team, s: Shape, a: []const f32, b: []const f32, c: []f32, opts: g05.Options) !void {
     const buf = try gpa.alloc(f32, try E.packedLen(s.k, s.n));
     defer gpa.free(buf);
     const p = try E.pack(buf, b, s.k, s.n, 0);
-    const job = try E.bind(s, a, p, 0, c, .{ .accumulate = accumulate });
-    job.run();
+    const job = try E.bind(s, a, p, 0, c, opts);
+    dispatch(team, &job);
 }
 
-pub fn mul(gpa: A, s: Shape, a: []const f32, b: []const f32, c: []f32, accumulate: bool) !void {
-    return mulWith(Kernel, gpa, s, a, b, c, accumulate);
+/// c[m,n] (+)= a[m,k] b[k,n], all dense row-major. Packs b on every call,
+/// which is the eager-mode cost; a prepared plan would keep the packed copy.
+pub fn mulWith(comptime E: type, gpa: A, s: Shape, a: []const f32, b: []const f32, c: []f32, accumulate: bool) !void {
+    return product(E, gpa, null, s, a, b, c, .{ .accumulate = accumulate });
+}
+
+pub fn mul(gpa: A, team: ?*Team, s: Shape, a: []const f32, b: []const f32, c: []f32, accumulate: bool) !void {
+    return product(Kernel, gpa, team, s, a, b, c, .{ .accumulate = accumulate });
+}
+
+/// c = relu?(a b + bias), with the bias row and relu applied inside the last
+/// kernel pass, so the intermediates are never written to memory.
+pub fn mulFused(gpa: A, team: ?*Team, s: Shape, a: []const f32, b: []const f32, bias: []const f32, relu: bool, c: []f32) !void {
+    return product(Kernel, gpa, team, s, a, b, c, .{ .bias = bias, .relu = relu });
 }
 
 /// dst[cols,rows] = transpose of src[rows,cols].

@@ -68,9 +68,15 @@ pub const Adam = struct {
     /// `slot` is the parameter's index in the list given to `init`.
     pub fn step(o: *Adam, slot: usize, param: Tensor, grad: []const f32) !void {
         const m = o.m[slot];
+        if (grad.len != m.len or try param.count() != m.len) return error.Shape;
+        o.apply(slot, try param.writable(), grad);
+    }
+
+    /// The update rule on raw buffers, for a caller that already owns the
+    /// write path (a planned session). Lengths must match the slot.
+    pub fn apply(o: *Adam, slot: usize, dst: []f32, grad: []const f32) void {
+        const m = o.m[slot];
         const v = o.v[slot];
-        if (grad.len != m.len) return error.Shape;
-        const dst = try param.writable();
         const tf: f32 = @floatFromInt(o.t);
         const c1 = 1 - std.math.pow(f32, o.beta1, tf);
         const c2 = 1 - std.math.pow(f32, o.beta2, tf);

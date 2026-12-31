@@ -15,13 +15,18 @@
 //! descending walk is a valid reverse topological order. Fan-in (a value
 //! used twice, even twice by the same node) is a plain `+=` on one buffer.
 //!
-//! Not done yet: save-mask pruning (all values are pinned until `deinit`),
-//! loops/scans, and a prepared no-allocation backward. See docs/ROADMAP.md.
+//! The tape is the eager path and the recording that `compile/` lowers into
+//! a prepared, allocation-free program. Derivative rules live in rules.zig.
+//!
+//! Not done yet: save-mask pruning (all values are pinned until `deinit`)
+//! and loops/scans. See docs/ROADMAP.md.
 const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
 const schema = @import("../ops/schema.zig");
 const quant = @import("../quant/quant.zig");
+const rules = @import("rules.zig");
+const gemm = @import("../ops/gemm.zig");
 
 const A = std.mem.Allocator;
 const Tensor = core.Tensor;
@@ -31,31 +36,18 @@ const Layout = core.Layout;
 /// parent share bytes but are different values.
 pub const ValueId = enum(u32) { _ };
 
-const Kind = union(enum) {
-    binary: cpu.Binary,
-    unary: cpu.Unary,
-    matmul,
-    sum,
-    geometric,
-    /// Index into `Tape.targets`.
-    softmax_ce: u32,
-    /// Index into `Tape.qparams`.
-    fake_quant: u32,
-    /// Index into `Tape.maps`: the view expressed over a dense parent, so
-    /// `map.pos(j)` is the parent's logical index for view element j.
-    view: u32,
-};
-
-const Node = struct {
-    kind: Kind,
+pub const Node = struct {
+    op: rules.Op,
     in: [2]u32,
     out: u32,
 };
 
-const Value = struct {
+pub const Value = struct {
     t: Tensor,
     version: u64,
     requires: bool,
+    /// A tape-owned constant rather than an external tensor.
+    constant: bool = false,
 };
 
 pub const Grads = struct {
@@ -86,13 +78,12 @@ pub const Tape = struct {
     gpa: A,
     values: std.ArrayList(Value) = .empty,
     nodes: std.ArrayList(Node) = .empty,
-    maps: std.ArrayList(Layout) = .empty,
-    targets: std.ArrayList([]u32) = .empty,
-    qparams: std.ArrayList(quant.Params) = .empty,
     /// `strict` uses the scalar kernels everywhere and is bit-reproducible.
     /// `fma_allowed` lets matmul and its pullback use the packed FMA engine:
     /// about an order of magnitude faster, different in the last bits.
     policy: schema.NumericPolicy = schema.default_policy,
+    /// Optional workers for large matmuls under `fma_allowed`.
+    team: ?*gemm.Team = null,
 
     pub fn init(gpa: A) Tape {
         return .{ .gpa = gpa };
@@ -103,11 +94,11 @@ pub const Tape = struct {
     pub fn deinit(tape: *Tape) void {
         for (tape.values.items) |*v| v.t.deinit();
         tape.values.deinit(tape.gpa);
+        for (tape.nodes.items) |n| switch (n.op) {
+            .softmax_ce => |t| tape.gpa.free(t),
+            else => {},
+        };
         tape.nodes.deinit(tape.gpa);
-        tape.maps.deinit(tape.gpa);
-        for (tape.targets.items) |t| tape.gpa.free(t);
-        tape.targets.deinit(tape.gpa);
-        tape.qparams.deinit(tape.gpa);
         tape.* = undefined;
     }
 
@@ -127,7 +118,9 @@ pub const Tape = struct {
     pub fn constant(tape: *Tape, shape: []const usize, data: []const f32) !ValueId {
         var own = try Tensor.from(tape.gpa, shape, data);
         errdefer own.deinit();
-        return tape.pushValue(own, false);
+        const id = try tape.pushValue(own, false);
+        tape.values.items[@backingInt(id)].constant = true;
+        return id;
     }
 
     pub fn add(tape: *Tape, a: ValueId, b: ValueId) !ValueId {
@@ -150,24 +143,13 @@ pub const Tape = struct {
     }
 
     pub fn matmul(tape: *Tape, a: ValueId, b: ValueId) !ValueId {
-        const x = tape.value(a);
-        const y = tape.value(b);
-        const sh = try cpu.matmulShape(x, y);
-        var out = try Tensor.zeros(tape.gpa, &.{ sh.m, sh.n });
-        errdefer out.deinit();
-        switch (tape.policy) {
-            .strict => try cpu.matmul(x, y, out.st.data),
-            .fma_allowed => try cpu.matmulFast(tape.gpa, x, y, out.st.data),
-        }
-        return tape.pushNode(.matmul, .{ a, b }, out);
+        const sh = try cpu.matmulShape(tape.value(a), tape.value(b));
+        return tape.apply(.matmul, a, b, &.{ sh.m, sh.n });
     }
 
     /// Sum of every element, as a rank-0 value.
     pub fn sum(tape: *Tape, a: ValueId) !ValueId {
-        const s = try cpu.sum(tape.value(a));
-        var out = try Tensor.from(tape.gpa, &.{}, &.{s});
-        errdefer out.deinit();
-        return tape.pushNode(.sum, .{ a, a }, out);
+        return tape.apply(.sum, a, a, &.{});
     }
 
     /// Mean of every element. Composite: sum, then multiply by 1/n.
@@ -181,16 +163,9 @@ pub const Tape = struct {
     /// Mean softmax cross-entropy of logits [batch, classes] against integer
     /// class targets. One fused node: no probability tensor is recorded.
     pub fn softmaxCrossEntropy(tape: *Tape, logits: ValueId, targets: []const u32) !ValueId {
-        const loss = try cpu.softmaxCrossEntropy(tape.value(logits), targets, null, 1);
-        try tape.targets.ensureUnusedCapacity(tape.gpa, 1);
         const own = try tape.gpa.dupe(u32, targets);
         errdefer tape.gpa.free(own);
-        var out = try Tensor.from(tape.gpa, &.{}, &.{loss});
-        errdefer out.deinit();
-        const slot = std.math.cast(u32, tape.targets.items.len) orelse return error.Overflow;
-        const id = try tape.pushNode(.{ .softmax_ce = slot }, .{ logits, logits }, out);
-        tape.targets.appendAssumeCapacity(own);
-        return id;
+        return tape.apply(.{ .softmax_ce = own }, logits, logits, &.{});
     }
 
     /// Quantize-dequantize for quantization-aware training. Forward applies
@@ -198,27 +173,14 @@ pub const Tape = struct {
     /// estimator, zero where the input was clamped.
     pub fn fakeQuant(tape: *Tape, a: ValueId, p: quant.Params) !ValueId {
         const x = tape.value(a);
-        const src = try cpu.Dense.of(tape.gpa, x);
-        defer src.deinit(tape.gpa);
-        try tape.qparams.ensureUnusedCapacity(tape.gpa, 1);
-        var out = try Tensor.zeros(tape.gpa, x.dims());
-        errdefer out.deinit();
-        quant.fakeQuant(src.data, out.st.data, p);
-        const slot = std.math.cast(u32, tape.qparams.items.len) orelse return error.Overflow;
-        const id = try tape.pushNode(.{ .fake_quant = slot }, .{ a, a }, out);
-        tape.qparams.appendAssumeCapacity(p);
-        return id;
+        return tape.apply(.{ .fake_quant = p }, a, a, x.dims());
     }
 
     /// Cl(3,0) geometric product over a protected trailing axis of 8.
     pub fn geometric(tape: *Tape, a: ValueId, b: ValueId) !ValueId {
         const x = tape.value(a);
-        const y = tape.value(b);
-        _ = try cpu.geometricCheck(x, y);
-        var out = try Tensor.zeros(tape.gpa, x.dims());
-        errdefer out.deinit();
-        try cpu.geometric(x, y, out.st.data);
-        return tape.pushNode(.geometric, .{ a, b }, out);
+        _ = try cpu.geometricCheck(x, tape.value(b));
+        return tape.apply(.geometric, a, b, x.dims());
     }
 
     // Views share the parent's storage. Each records its own index map so
@@ -273,7 +235,7 @@ pub const Tape = struct {
             i -= 1;
             const node = tape.nodes.items[i];
             const g: []const f32 = bufs[node.out] orelse continue;
-            const slots: usize = if (isBinary(node.kind)) 2 else 1;
+            const slots: usize = if (node.op.isBinary()) 2 else 1;
             for (0..slots) |s| {
                 const id = node.in[s];
                 if (vals[id].requires and bufs[id] == null) {
@@ -282,166 +244,46 @@ pub const Tape = struct {
                     bufs[id] = z;
                 }
             }
-            try tape.pull(gpa, node, g, bufs);
+            const dy: ?[]f32 = if (node.op.isBinary()) bufs[node.in[1]] else null;
+            try rules.pull(.{ .scratch = gpa, .policy = tape.policy, .team = tape.team }, node.op, vals[node.in[0]].t, vals[node.in[1]].t, vals[node.out].t, g, bufs[node.in[0]], dy);
         }
         return grads;
     }
 
-    fn isBinary(k: Kind) bool {
-        return switch (k) {
-            .binary, .matmul, .geometric => true,
-            .unary, .sum, .view, .softmax_ce, .fake_quant => false,
-        };
-    }
-
-    fn pull(tape: *const Tape, gpa: A, node: Node, g: []const f32, bufs: []?[]f32) !void {
-        const vals = tape.values.items;
-        const x = vals[node.in[0]].t;
-        const dx: ?[]f32 = bufs[node.in[0]];
-        switch (node.kind) {
-            .binary => |op| {
-                const y = vals[node.in[1]].t;
-                const dy: ?[]f32 = bufs[node.in[1]];
-                const out = vals[node.out].t.l;
-                // Logical destination of output element j in each operand:
-                // reduces broadcast axes without materializing anything.
-                const lx = try (try Layout.dense(x.dims())).expand(out);
-                const ly = try (try Layout.dense(y.dims())).expand(out);
-                switch (op) {
-                    // No operand payload is read on these two paths.
-                    .add, .sub => {
-                        if (dx) |d| for (g, 0..) |gj, j| {
-                            d[lx.pos(j)] += gj;
-                        };
-                        const sgn: f32 = if (op == .add) 1 else -1;
-                        if (dy) |d| for (g, 0..) |gj, j| {
-                            d[ly.pos(j)] += sgn * gj;
-                        };
-                    },
-                    .mul => {
-                        const p = try cpu.BinaryPlan.init(x, y);
-                        if (dx) |d| for (g, 0..) |gj, j| {
-                            d[lx.pos(j)] += gj * y.st.data[p.y.pos(j)];
-                        };
-                        if (dy) |d| for (g, 0..) |gj, j| {
-                            d[ly.pos(j)] += gj * x.st.data[p.x.pos(j)];
-                        };
-                    },
-                }
-            },
-            .unary => |op| {
-                const d = dx orelse return;
-                switch (op) {
-                    .neg => for (d, g) |*v, gj| {
-                        v.* -= gj;
-                    },
-                    .relu => for (d, g, 0..) |*v, gj, j| {
-                        if (x.st.data[x.l.pos(j)] > 0) v.* += gj;
-                    },
-                    .tanh => {
-                        const o = vals[node.out].t.st.data; // output is fresh and dense
-                        for (d, g, o) |*v, gj, oj| v.* += gj * (1 - oj * oj);
-                    },
-                }
-            },
-            .matmul => {
-                const y = vals[node.in[1]].t;
-                const sh = try cpu.matmulShape(x, y);
-                if (tape.policy == .fma_allowed) {
-                    if (node.in[0] == node.in[1]) {
-                        // One buffer in both slots: accumulate a side at a time.
-                        try cpu.matmulPullFast(gpa, x, y, g, dx, null);
-                        try cpu.matmulPullFast(gpa, x, y, g, null, dx);
-                    } else {
-                        try cpu.matmulPullFast(gpa, x, y, g, dx, bufs[node.in[1]]);
-                    }
-                    return;
-                }
-                if (dx) |d| {
-                    // dA[i,p] += sum_j G[i,j] B[p,j]
-                    for (0..sh.m) |ii| for (0..sh.k) |p| {
-                        var acc: f32 = 0;
-                        for (0..sh.n) |j| acc += g[ii * sh.n + j] * y.st.data[cpu.at2(y.l, p, j)];
-                        d[ii * sh.k + p] += acc;
-                    };
-                }
-                if (bufs[node.in[1]]) |d| {
-                    // dB[p,j] += sum_i A[i,p] G[i,j]
-                    for (0..sh.m) |ii| for (0..sh.k) |p| {
-                        const a = x.st.data[cpu.at2(x.l, ii, p)];
-                        for (0..sh.n) |j| d[p * sh.n + j] += a * g[ii * sh.n + j];
-                    };
-                }
-            },
-            .sum => {
-                const d = dx orelse return;
-                for (d) |*v| v.* += g[0];
-            },
-            .geometric => {
-                const y = vals[node.in[1]].t;
-                if (node.in[0] == node.in[1]) {
-                    // Same buffer in both slots: accumulate one side at a time.
-                    try cpu.geometricPull(x, y, g, dx, null);
-                    try cpu.geometricPull(x, y, g, null, dx);
-                } else {
-                    try cpu.geometricPull(x, y, g, dx, bufs[node.in[1]]);
-                }
-            },
-            .softmax_ce => |slot| {
-                _ = try cpu.softmaxCrossEntropy(x, tape.targets.items[slot], dx orelse return, g[0]);
-            },
-            .fake_quant => |slot| {
-                const d = dx orelse return;
-                const src = try cpu.Dense.of(gpa, x);
-                defer src.deinit(gpa);
-                quant.fakeQuantPull(src.data, g, d, tape.qparams.items[slot]);
-            },
-            .view => |m| {
-                const d = dx orelse return;
-                const map = tape.maps.items[m];
-                for (g, 0..) |gj, j| d[map.pos(j)] += gj;
-            },
-        }
-    }
-
     fn binaryOp(tape: *Tape, op: cpu.Binary, a: ValueId, b: ValueId) !ValueId {
-        const x = tape.value(a);
-        const y = tape.value(b);
-        const p = try cpu.BinaryPlan.init(x, y);
-        var out = try Tensor.zeros(tape.gpa, p.out.dims());
-        errdefer out.deinit();
-        cpu.binary(op, p, x, y, out.st.data);
-        return tape.pushNode(.{ .binary = op }, .{ a, b }, out);
+        const p = try cpu.BinaryPlan.init(tape.value(a), tape.value(b));
+        return tape.apply(.{ .binary = op }, a, b, p.out.dims());
     }
 
     fn unaryOp(tape: *Tape, op: cpu.Unary, a: ValueId) !ValueId {
         const x = tape.value(a);
-        var out = try Tensor.zeros(tape.gpa, x.dims());
+        return tape.apply(.{ .unary = op }, a, a, x.dims());
+    }
+
+    /// Evaluates one op into fresh dense storage and records it.
+    fn apply(tape: *Tape, op: rules.Op, a: ValueId, b: ValueId, shape: []const usize) !ValueId {
+        var out = try Tensor.zeros(tape.gpa, shape);
         errdefer out.deinit();
-        cpu.unary(op, x, out.st.data);
-        return tape.pushNode(.{ .unary = op }, .{ a, a }, out);
+        try rules.eval(.{ .scratch = tape.gpa, .policy = tape.policy, .team = tape.team }, op, tape.value(a), tape.value(b), out.st.data);
+        return tape.pushNode(op, .{ a, b }, out);
     }
 
     fn pushView(tape: *Tape, a: ValueId, l: Layout, map: Layout) !ValueId {
-        try tape.maps.ensureUnusedCapacity(tape.gpa, 1);
         var out = try tape.value(a).view(l);
         errdefer out.deinit();
-        const m = std.math.cast(u32, tape.maps.items.len) orelse return error.Overflow;
-        const id = try tape.pushNode(.{ .view = m }, .{ a, a }, out);
-        tape.maps.appendAssumeCapacity(map);
-        return id;
+        return tape.pushNode(.{ .view = map }, .{ a, a }, out);
     }
 
-    /// Takes ownership of `out` on success only.
-    fn pushNode(tape: *Tape, kind: Kind, in: [2]ValueId, out: Tensor) !ValueId {
+    /// Takes ownership of `out` on success only. Every node is recorded, also
+    /// those off every gradient path: a lowered program replays the forward.
+    fn pushNode(tape: *Tape, op: rules.Op, in: [2]ValueId, out: Tensor) !ValueId {
         const a = @backingInt(in[0]);
         const b = @backingInt(in[1]);
         const vals = tape.values.items;
         const requires = vals[a].requires or vals[b].requires;
         try tape.nodes.ensureUnusedCapacity(tape.gpa, 1);
         const id = try tape.pushValue(out, requires);
-        // Nodes off every gradient path are never walked, so never recorded.
-        if (requires) tape.nodes.appendAssumeCapacity(.{ .kind = kind, .in = .{ a, b }, .out = @backingInt(id) });
+        tape.nodes.appendAssumeCapacity(.{ .op = op, .in = .{ a, b }, .out = @backingInt(id) });
         return id;
     }
 
