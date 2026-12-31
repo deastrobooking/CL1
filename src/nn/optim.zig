@@ -15,7 +15,7 @@ pub const Sgd = struct {
     }
 };
 
-/// Adam with bias correction. One slot of moments per parameter, FP32:
+/// Adam with bias correction and optional decoupled weight decay (AdamW). One slot of moments per parameter, FP32:
 /// with weights and gradients that is the 16 bytes/parameter of guide 6.4.
 pub const Adam = struct {
     gpa: A,
@@ -23,6 +23,8 @@ pub const Adam = struct {
     beta1: f32 = 0.9,
     beta2: f32 = 0.999,
     eps: f32 = 1e-8,
+    /// Decoupled (AdamW): applied to the weight directly, not to the gradient.
+    weight_decay: f32 = 0,
     t: u32 = 0,
     m: [][]f32,
     v: [][]f32,
@@ -75,7 +77,7 @@ pub const Adam = struct {
         for (dst, grad, m, v) |*w, g, *mi, *vi| {
             mi.* = o.beta1 * mi.* + (1 - o.beta1) * g;
             vi.* = o.beta2 * vi.* + (1 - o.beta2) * g * g;
-            w.* -= o.lr * (mi.* / c1) / (@sqrt(vi.* / c2) + o.eps);
+            w.* -= o.lr * ((mi.* / c1) / (@sqrt(vi.* / c2) + o.eps) + o.weight_decay * w.*);
         }
     }
 };
@@ -104,6 +106,18 @@ test "adam first step moves each weight by lr against the gradient sign" {
     try T.expectApproxEqAbs(@as(f32, 1.1), w.st.data[1], 1e-5);
     try T.expectEqual(@as(f32, 1), w.st.data[2]);
     try T.expectError(error.Shape, opt.step(0, w, &.{1}));
+}
+
+test "adamw decays the weight even with a zero gradient" {
+    var w = try Tensor.from(alloc, &.{2}, &.{ 2, -4 });
+    defer w.deinit();
+    var opt = try Adam.init(alloc, &.{w}, 0.1);
+    defer opt.deinit();
+    opt.weight_decay = 0.5;
+    opt.begin();
+    try opt.step(0, w, &.{ 0, 0 });
+    try T.expectApproxEqAbs(@as(f32, 1.9), w.st.data[0], 1e-6); // 2 - 0.1 * 0.5 * 2
+    try T.expectApproxEqAbs(@as(f32, -3.8), w.st.data[1], 1e-6);
 }
 
 fn adamLifecycle(a: A) !void {

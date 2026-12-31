@@ -21,6 +21,7 @@ const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
 const schema = @import("../ops/schema.zig");
+const quant = @import("../quant/quant.zig");
 
 const A = std.mem.Allocator;
 const Tensor = core.Tensor;
@@ -36,6 +37,10 @@ const Kind = union(enum) {
     matmul,
     sum,
     geometric,
+    /// Index into `Tape.targets`.
+    softmax_ce: u32,
+    /// Index into `Tape.qparams`.
+    fake_quant: u32,
     /// Index into `Tape.maps`: the view expressed over a dense parent, so
     /// `map.pos(j)` is the parent's logical index for view element j.
     view: u32,
@@ -82,6 +87,12 @@ pub const Tape = struct {
     values: std.ArrayList(Value) = .empty,
     nodes: std.ArrayList(Node) = .empty,
     maps: std.ArrayList(Layout) = .empty,
+    targets: std.ArrayList([]u32) = .empty,
+    qparams: std.ArrayList(quant.Params) = .empty,
+    /// `strict` uses the scalar kernels everywhere and is bit-reproducible.
+    /// `fma_allowed` lets matmul and its pullback use the packed FMA engine:
+    /// about an order of magnitude faster, different in the last bits.
+    policy: schema.NumericPolicy = schema.default_policy,
 
     pub fn init(gpa: A) Tape {
         return .{ .gpa = gpa };
@@ -94,6 +105,9 @@ pub const Tape = struct {
         tape.values.deinit(tape.gpa);
         tape.nodes.deinit(tape.gpa);
         tape.maps.deinit(tape.gpa);
+        for (tape.targets.items) |t| tape.gpa.free(t);
+        tape.targets.deinit(tape.gpa);
+        tape.qparams.deinit(tape.gpa);
         tape.* = undefined;
     }
 
@@ -141,7 +155,10 @@ pub const Tape = struct {
         const sh = try cpu.matmulShape(x, y);
         var out = try Tensor.zeros(tape.gpa, &.{ sh.m, sh.n });
         errdefer out.deinit();
-        try cpu.matmul(x, y, out.st.data);
+        switch (tape.policy) {
+            .strict => try cpu.matmul(x, y, out.st.data),
+            .fma_allowed => try cpu.matmulFast(tape.gpa, x, y, out.st.data),
+        }
         return tape.pushNode(.matmul, .{ a, b }, out);
     }
 
@@ -159,6 +176,38 @@ pub const Tape = struct {
         const s = try tape.sum(a);
         const k = try tape.constant(&.{}, &.{1.0 / @as(f32, @floatFromInt(@max(n, 1)))});
         return tape.mul(s, k);
+    }
+
+    /// Mean softmax cross-entropy of logits [batch, classes] against integer
+    /// class targets. One fused node: no probability tensor is recorded.
+    pub fn softmaxCrossEntropy(tape: *Tape, logits: ValueId, targets: []const u32) !ValueId {
+        const loss = try cpu.softmaxCrossEntropy(tape.value(logits), targets, null, 1);
+        try tape.targets.ensureUnusedCapacity(tape.gpa, 1);
+        const own = try tape.gpa.dupe(u32, targets);
+        errdefer tape.gpa.free(own);
+        var out = try Tensor.from(tape.gpa, &.{}, &.{loss});
+        errdefer out.deinit();
+        const slot = std.math.cast(u32, tape.targets.items.len) orelse return error.Overflow;
+        const id = try tape.pushNode(.{ .softmax_ce = slot }, .{ logits, logits }, out);
+        tape.targets.appendAssumeCapacity(own);
+        return id;
+    }
+
+    /// Quantize-dequantize for quantization-aware training. Forward applies
+    /// the real rounding and clamp; backward is the straight-through
+    /// estimator, zero where the input was clamped.
+    pub fn fakeQuant(tape: *Tape, a: ValueId, p: quant.Params) !ValueId {
+        const x = tape.value(a);
+        const src = try cpu.Dense.of(tape.gpa, x);
+        defer src.deinit(tape.gpa);
+        try tape.qparams.ensureUnusedCapacity(tape.gpa, 1);
+        var out = try Tensor.zeros(tape.gpa, x.dims());
+        errdefer out.deinit();
+        quant.fakeQuant(src.data, out.st.data, p);
+        const slot = std.math.cast(u32, tape.qparams.items.len) orelse return error.Overflow;
+        const id = try tape.pushNode(.{ .fake_quant = slot }, .{ a, a }, out);
+        tape.qparams.appendAssumeCapacity(p);
+        return id;
     }
 
     /// Cl(3,0) geometric product over a protected trailing axis of 8.
@@ -233,7 +282,7 @@ pub const Tape = struct {
                     bufs[id] = z;
                 }
             }
-            try tape.pull(node, g, bufs);
+            try tape.pull(gpa, node, g, bufs);
         }
         return grads;
     }
@@ -241,11 +290,11 @@ pub const Tape = struct {
     fn isBinary(k: Kind) bool {
         return switch (k) {
             .binary, .matmul, .geometric => true,
-            .unary, .sum, .view => false,
+            .unary, .sum, .view, .softmax_ce, .fake_quant => false,
         };
     }
 
-    fn pull(tape: *const Tape, node: Node, g: []const f32, bufs: []?[]f32) !void {
+    fn pull(tape: *const Tape, gpa: A, node: Node, g: []const f32, bufs: []?[]f32) !void {
         const vals = tape.values.items;
         const x = vals[node.in[0]].t;
         const dx: ?[]f32 = bufs[node.in[0]];
@@ -298,6 +347,16 @@ pub const Tape = struct {
             .matmul => {
                 const y = vals[node.in[1]].t;
                 const sh = try cpu.matmulShape(x, y);
+                if (tape.policy == .fma_allowed) {
+                    if (node.in[0] == node.in[1]) {
+                        // One buffer in both slots: accumulate a side at a time.
+                        try cpu.matmulPullFast(gpa, x, y, g, dx, null);
+                        try cpu.matmulPullFast(gpa, x, y, g, null, dx);
+                    } else {
+                        try cpu.matmulPullFast(gpa, x, y, g, dx, bufs[node.in[1]]);
+                    }
+                    return;
+                }
                 if (dx) |d| {
                     // dA[i,p] += sum_j G[i,j] B[p,j]
                     for (0..sh.m) |ii| for (0..sh.k) |p| {
@@ -327,6 +386,15 @@ pub const Tape = struct {
                 } else {
                     try cpu.geometricPull(x, y, g, dx, bufs[node.in[1]]);
                 }
+            },
+            .softmax_ce => |slot| {
+                _ = try cpu.softmaxCrossEntropy(x, tape.targets.items[slot], dx orelse return, g[0]);
+            },
+            .fake_quant => |slot| {
+                const d = dx orelse return;
+                const src = try cpu.Dense.of(gpa, x);
+                defer src.deinit(gpa);
+                quant.fakeQuantPull(src.data, g, d, tape.qparams.items[slot]);
             },
             .view => |m| {
                 const d = dx orelse return;
@@ -663,11 +731,66 @@ test "structured-op gate: geometric product differentiates through the tape" {
     try T.expectError(error.Shape, tape.geometric(vb, vb));
 }
 
-fn lifecycle(a: A) !void {
+fn ceGraph(tape: *Tape, v: []const ValueId) !ValueId {
+    const logits = try tape.add(try tape.matmul(try tape.permute2(v[0], 0, 1), v[1]), v[2]);
+    return tape.softmaxCrossEntropy(logits, &.{ 2, 0, 1 });
+}
+
+test "finite differences: softmax cross-entropy through a linear layer" {
+    var x = try Tensor.from(alloc, &.{ 2, 3 }, &.{ 0.5, -1, 0.25, 0.75, -0.5, 1.5 }); // used transposed: [3,2]
+    defer x.deinit();
+    var w = try Tensor.from(alloc, &.{ 2, 3 }, &.{ 0.25, -0.5, 0.75, 0.125, -0.25, 0.5 });
+    defer w.deinit();
+    var b = try Tensor.from(alloc, &.{3}, &.{ 0.125, -0.25, 0.0625 });
+    defer b.deinit();
+    try checkGradients(ceGraph, &.{ x, w, b }, 1.0 / 128.0, 2e-3);
+}
+
+test "fake-quant node: real rounding forward, masked straight-through backward" {
+    var x = try Tensor.from(alloc, &.{4}, &.{ -100, 0.3, 0.74, 100 });
+    defer x.deinit();
+    var w = try Tensor.from(alloc, &.{4}, &.{ 1, 2, 3, 4 });
+    defer w.deinit();
+    var tape = Tape.init(alloc);
+    defer tape.deinit();
+    const vx = try tape.leaf(x, true);
+    const q = try tape.fakeQuant(try tape.reverse(vx, 0), .{ .scale = 0.5 }); // strided input
+    try T.expectEqualSlices(f32, &.{ 63.5, 0.5, 0.5, -64 }, tape.value(q).st.data);
+    const z = try tape.sum(try tape.mul(q, try tape.leaf(w, false)));
+    var g = try tape.backward(alloc, z);
+    defer g.deinit();
+    // Clamped ends get no gradient; the middle two pass w through, un-reversed.
+    try T.expectEqualSlices(f32, &.{ 0, 3, 2, 0 }, g.get(vx).?);
+}
+
+fn lossLifecycle(a: A) !void {
     var x = try Tensor.from(a, &.{ 2, 2 }, &.{ 1, 2, 3, 4 });
     defer x.deinit();
     var tape = Tape.init(a);
     defer tape.deinit();
+    const vx = try tape.leaf(x, true);
+    const q = try tape.fakeQuant(try tape.permute2(vx, 0, 1), .{ .scale = 0.25 });
+    const z = try tape.softmaxCrossEntropy(q, &.{ 1, 0 });
+    var g = try tape.backward(a, z);
+    defer g.deinit();
+}
+
+test "loss and quantizer nodes unwind on allocation failure" {
+    try T.checkAllAllocationFailures(alloc, lossLifecycle, .{});
+}
+
+fn lifecycleFast(a: A) !void {
+    return lifecycleWith(a, .fma_allowed);
+}
+fn lifecycle(a: A) !void {
+    return lifecycleWith(a, .strict);
+}
+fn lifecycleWith(a: A, policy: schema.NumericPolicy) !void {
+    var x = try Tensor.from(a, &.{ 2, 2 }, &.{ 1, 2, 3, 4 });
+    defer x.deinit();
+    var tape = Tape.init(a);
+    defer tape.deinit();
+    tape.policy = policy;
     const vx = try tape.leaf(x, true);
     const t = try tape.permute2(vx, 0, 1);
     const m = try tape.matmul(vx, t);
@@ -678,4 +801,29 @@ fn lifecycle(a: A) !void {
 
 test "every allocation failure in record and backward unwinds cleanly" {
     try T.checkAllAllocationFailures(alloc, lifecycle, .{});
+    try T.checkAllAllocationFailures(alloc, lifecycleFast, .{});
+}
+
+test "fma_allowed policy matches strict gradients to rounding" {
+    var x = try Tensor.zeros(alloc, &.{ 5, 7 });
+    defer x.deinit();
+    var w = try Tensor.zeros(alloc, &.{ 7, 7 });
+    defer w.deinit();
+    for (0..35) |i| try x.set(i, @as(f32, @floatFromInt(i % 9)) * 0.125 - 0.5);
+    for (0..49) |i| try w.set(i, @as(f32, @floatFromInt((i * 5) % 11)) * 0.0625 - 0.25);
+    var ref: [2][49]f32 = undefined;
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }, 0..) |policy, k| {
+        var tape = Tape.init(alloc);
+        defer tape.deinit();
+        tape.policy = policy;
+        const vx = try tape.leaf(x, false);
+        const vw = try tape.leaf(w, true);
+        const wt = try tape.permute2(vw, 0, 1); // strided operand
+        const h = try tape.tanh(try tape.matmul(vx, wt));
+        const z = try tape.mean(try tape.matmul(try tape.matmul(h, vw), vw)); // w used three times
+        var g = try tape.backward(alloc, z);
+        defer g.deinit();
+        @memcpy(&ref[k], g.get(vw).?);
+    }
+    for (ref[0], ref[1]) |s, f| try T.expectApproxEqAbs(s, f, 1e-5);
 }

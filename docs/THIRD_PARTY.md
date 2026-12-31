@@ -22,6 +22,24 @@ CL1 is MIT licensed and has no build-time dependencies. This page records which 
 
 Clean-room statement: the tape, planner, kernels and schema in `src/` were written from the mechanism-level descriptions in [Zig_Engine_Source_Audit.md](Zig_Engine_Source_Audit.md) and from the prototype in [ZML_Tensor_Runtime.md](ZML_Tensor_Runtime.md). No source from the five reference projects was copied.
 
+## Wider Zig ecosystem (reported, not verified)
+
+The projects below come from a research survey supplied with the project notes. Nothing in this table has been checked from this repository: not the repositories' existence at the named locations, their licenses, their Zig versions, or the quoted results. Verify each before relying on it; record license and commit here when one is adopted.
+
+| Project | Reported role | Stance |
+|---|---|---|
+| znn | Pure-Zig tape autodiff with arena activations, many layers | Read for design. Closest to this engine's shape |
+| zigrad (AbdelStark) | Eager autograd plus lazy graph IR with optimization passes | Read for the IR pass pipeline. Reported as API-unstable |
+| numbat | Full stack with a five-level verification protocol | Adopt the verification method, not the code |
+| zoro, ZINC, TensorFold | Vulkan compute with kernels written in Zig | Read when a GPU backend is started. Reported as the better AMD route than ROCm |
+| zcuda, cuda.zig | CUDA bindings; Zig-to-PTX kernels; dynamic loading with CPU fallback | Candidate for an Nvidia backend |
+| onnxruntime.zig | ONNX Runtime wrapper | Candidate host-side reference runner |
+| Zant | ONNX to static library compiler for microcontrollers, with CMSIS-NN | Candidate deployment backend instead of writing a runtime |
+| CMSIS-NN | Arm int8 kernels | Benchmark against `quant.gemmI8` before hand-optimizing it. Arm only |
+| model2vec-zig | Zero-copy embedded weights, quantizer byte-identical to its Python reference | The parity bar to aim for |
+
+Note that the survey's "zigrad" (AbdelStark) is a different project from the Zigrad audited above (Marco-Christiani, LGPL v3).
+
 ## Not yet verified here
 
-The audit's probes against ZGML, Zigrad, GGML and Tinygrad (audit section 11) have not been rerun on this machine. The review's extra probe cases (GGML live view, Tinygrad `p+p`, ZGML nonzero offset) are still open.
+The quantizer and kernels have not been compared against PyTorch, tinygrad or any other outside implementation. The audit's probes against ZGML, Zigrad, GGML and Tinygrad (audit section 11) have not been rerun on this machine. The review's extra probe cases (GGML live view, Tinygrad `p+p`, ZGML nonzero offset) are still open.

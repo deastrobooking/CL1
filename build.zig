@@ -15,18 +15,33 @@ pub fn build(b: *std.Build) void {
     const test_step = b.step("test", "Run every unit test in the engine");
     test_step.dependOn(&b.addRunArtifact(tests).step);
 
-    // zig build example -- trains a small MLP and prints the loss curve
-    const example = b.addExecutable(.{
-        .name = "train_xor",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("examples/train_xor.zig"),
+    // The guide modules are standalone files: each is its own test root.
+    // (Guide 05 is already covered: src/ops/gemm.zig imports it.)
+    for ([_][]const u8{ "g02_tape", "g03_ownership", "g04_plans", "g06_engine" }) |name| {
+        const guide = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path(b.fmt("src/guides/{s}.zig", .{name})),
             .target = target,
             .optimize = optimize,
-            .imports = &.{.{ .name = "cl1", .module = mod }},
-        }),
-    });
-    const example_step = b.step("example", "Train the XOR MLP example");
-    example_step.dependOn(&b.addRunArtifact(example).step);
+        }) });
+        test_step.dependOn(&b.addRunArtifact(guide).step);
+    }
+
+    // zig build example / zig build classify
+    for ([_][3][]const u8{
+        .{ "example", "train_xor", "Train the XOR MLP example" },
+        .{ "classify", "train_classifier", "Train a classifier, then check it with int8 weights" },
+    }) |e| {
+        const exe = b.addExecutable(.{
+            .name = e[1],
+            .root_module = b.createModule(.{
+                .root_source_file = b.path(b.fmt("examples/{s}.zig", .{e[1]})),
+                .target = target,
+                .optimize = optimize,
+                .imports = &.{.{ .name = "cl1", .module = mod }},
+            }),
+        });
+        b.step(e[0], e[2]).dependOn(&b.addRunArtifact(exe).step);
+    }
 
     // zig build bench -- always ReleaseFast, numbers are meaningless otherwise
     const bench_mod = b.addModule("cl1_fast", .{

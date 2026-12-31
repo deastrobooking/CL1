@@ -8,6 +8,7 @@
 const std = @import("std");
 const core = @import("../core/tensor.zig");
 const clifford = @import("clifford.zig");
+const gemm = @import("gemm.zig");
 
 const Tensor = core.Tensor;
 const Layout = core.Layout;
@@ -119,6 +120,39 @@ pub fn sum(x: Tensor) Error!f32 {
     return @floatCast(acc);
 }
 
+/// Mean softmax cross-entropy over a batch of logits [batch, classes] with
+/// integer class targets. Fused and stable: log-sum-exp with the row
+/// maximum removed, and no probability tensor is materialized.
+/// When `dlogits` is given, accumulates upstream * (softmax - onehot) / batch
+/// into it (dense, logical shape of `logits`).
+pub fn softmaxCrossEntropy(logits: Tensor, targets: []const u32, dlogits: ?[]f32, upstream: f32) Error!f32 {
+    if (logits.l.rank != 2) return error.Shape;
+    const batch = logits.l.d[0];
+    const classes = logits.l.d[1];
+    if (batch == 0 or classes == 0 or targets.len != batch) return error.Shape;
+    for (targets) |t| if (t >= classes) return error.Bounds;
+    const xd = logits.st.data;
+    const inv: f64 = 1.0 / @as(f64, @floatFromInt(batch));
+    var loss: f64 = 0;
+    for (0..batch) |b| {
+        var peak = -std.math.inf(f32);
+        for (0..classes) |j| peak = @max(peak, xd[at2(logits.l, b, j)]);
+        var total: f64 = 0;
+        for (0..classes) |j| total += @exp(@as(f64, xd[at2(logits.l, b, j)] - peak));
+        const lse = @as(f64, peak) + @log(total);
+        loss += lse - xd[at2(logits.l, b, targets[b])];
+        if (dlogits) |d| {
+            const row = d[b * classes ..][0..classes];
+            for (row, 0..) |*v, j| {
+                const p = @exp(@as(f64, xd[at2(logits.l, b, j)]) - lse);
+                const hot: f64 = if (j == targets[b]) 1 else 0;
+                v.* += @floatCast(upstream * inv * (p - hot));
+            }
+        }
+    }
+    return @floatCast(loss * inv);
+}
+
 pub const MatmulShape = struct { m: usize, k: usize, n: usize };
 
 pub fn matmulShape(x: Tensor, y: Tensor) Error!MatmulShape {
@@ -151,6 +185,56 @@ pub fn matmul(x: Tensor, y: Tensor, dst: []f32) Error!void {
                 }
             }
         }
+    }
+}
+
+/// Row-major elements of a tensor: borrowed when the layout is already
+/// dense, otherwise an explicit packed copy the caller must free.
+pub const Dense = struct {
+    data: []const f32,
+    owned: ?[]f32 = null,
+
+    pub fn of(gpa: std.mem.Allocator, t: Tensor) !Dense {
+        if (try t.span()) |s| return .{ .data = s };
+        const buf = try gpa.alloc(f32, try t.l.count());
+        for (buf, 0..) |*v, j| v.* = t.st.data[t.l.pos(j)];
+        return .{ .data = buf, .owned = buf };
+    }
+    pub fn deinit(d: Dense, gpa: std.mem.Allocator) void {
+        if (d.owned) |o| gpa.free(o);
+    }
+};
+
+/// Packed FMA product (guide 05). Only legal under `fma_allowed`: results
+/// differ from `matmul` in the last bits. Strided operands are packed first.
+pub fn matmulFast(gpa: std.mem.Allocator, x: Tensor, y: Tensor, dst: []f32) !void {
+    const sh = try matmulShape(x, y);
+    const a = try Dense.of(gpa, x);
+    defer a.deinit(gpa);
+    const b = try Dense.of(gpa, y);
+    defer b.deinit(gpa);
+    try gemm.mul(gpa, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, b.data, dst, false);
+}
+
+/// Accumulating pullback of c = x y under `fma_allowed`:
+/// dx += g y^T and dy += x^T g, each as one packed product.
+pub fn matmulPullFast(gpa: std.mem.Allocator, x: Tensor, y: Tensor, g: []const f32, dx: ?[]f32, dy: ?[]f32) !void {
+    const sh = try matmulShape(x, y);
+    if (dx) |d| {
+        const b = try Dense.of(gpa, y);
+        defer b.deinit(gpa);
+        const bt = try gpa.alloc(f32, b.data.len);
+        defer gpa.free(bt);
+        gemm.transpose(b.data, sh.k, sh.n, bt);
+        try gemm.mul(gpa, .{ .m = sh.m, .k = sh.n, .n = sh.k }, g, bt, d, true);
+    }
+    if (dy) |d| {
+        const a = try Dense.of(gpa, x);
+        defer a.deinit(gpa);
+        const at = try gpa.alloc(f32, a.data.len);
+        defer gpa.free(at);
+        gemm.transpose(a.data, sh.m, sh.k, at);
+        try gemm.mul(gpa, .{ .m = sh.k, .k = sh.m, .n = sh.n }, at, g, d, true);
     }
 }
 
@@ -292,6 +376,56 @@ test "matmul on strided operands equals the packed product" {
     try matmul(arp, btp, &want);
     try T.expectEqualSlices(f32, &want, &got);
     try T.expectError(error.Shape, matmul(a, b, &got));
+}
+
+test "packed matmul and its pullback track the strict kernels on strided operands" {
+    var a = try iota(&.{ 9, 20 }, 0.125);
+    defer a.deinit();
+    var b = try iota(&.{ 11, 20 }, 0.0625);
+    defer b.deinit();
+    var ar = try a.reverse(1);
+    defer ar.deinit();
+    var bt = try b.permute2(0, 1); // [20,11]
+    defer bt.deinit();
+    var want: [99]f32 = undefined;
+    var got: [99]f32 = undefined;
+    try matmul(ar, bt, &want);
+    try matmulFast(alloc, ar, bt, &got);
+    for (want, got) |w, g| try T.expectApproxEqAbs(w, g, 1e-4 * @max(1, @abs(w)));
+    // Pullback against the definition, with g = want as the cotangent.
+    var dx: [180]f32 = @splat(1);
+    var dy: [220]f32 = @splat(-1);
+    try matmulPullFast(alloc, ar, bt, &want, &dx, &dy);
+    var arp = try ar.copy(alloc);
+    defer arp.deinit();
+    var btp = try bt.copy(alloc);
+    defer btp.deinit();
+    for (0..9) |i| for (0..20) |p| {
+        var acc: f64 = 1;
+        for (0..11) |j| acc += @as(f64, want[i * 11 + j]) * btp.st.data[p * 11 + j];
+        try T.expectApproxEqRel(acc, @as(f64, dx[i * 20 + p]), 1e-4);
+    };
+    for (0..20) |p| for (0..11) |j| {
+        var acc: f64 = -1;
+        for (0..9) |i| acc += @as(f64, arp.st.data[i * 20 + p]) * want[i * 11 + j];
+        try T.expectApproxEqRel(acc, @as(f64, dy[p * 11 + j]), 1e-4);
+    };
+}
+
+test "softmax cross-entropy: known values, stability, and argument checks" {
+    var z = try Tensor.zeros(alloc, &.{ 2, 4 });
+    defer z.deinit();
+    try T.expectApproxEqAbs(@as(f32, @log(4.0)), try softmaxCrossEntropy(z, &.{ 0, 3 }, null, 1), 1e-6);
+    var d: [8]f32 = @splat(0);
+    _ = try softmaxCrossEntropy(z, &.{ 0, 3 }, &d, 1);
+    try T.expectEqualSlices(f32, &.{ -0.375, 0.125, 0.125, 0.125, 0.125, 0.125, 0.125, -0.375 }, &d);
+    // Huge logits must not overflow: the correct class dominates, loss ~ 0.
+    var big = try Tensor.from(alloc, &.{ 1, 3 }, &.{ 1000, -1000, 999 });
+    defer big.deinit();
+    const l = try softmaxCrossEntropy(big, &.{0}, null, 1);
+    try T.expectApproxEqAbs(@as(f32, @log(1.0 + @exp(-1.0))), l, 1e-6);
+    try T.expectError(error.Bounds, softmaxCrossEntropy(z, &.{ 0, 4 }, null, 1));
+    try T.expectError(error.Shape, softmaxCrossEntropy(z, &.{0}, null, 1));
 }
 
 test "sum uses logical elements of a view" {

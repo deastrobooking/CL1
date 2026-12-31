@@ -12,11 +12,13 @@ pub const tensor = @import("core/tensor.zig");
 pub const schema = @import("ops/schema.zig");
 pub const cpu = @import("ops/cpu.zig");
 pub const clifford = @import("ops/clifford.zig");
+pub const gemm = @import("ops/gemm.zig");
 pub const autograd = @import("autograd/tape.zig");
 pub const nn = struct {
     pub const layers = @import("nn/layers.zig");
     pub const optim = @import("nn/optim.zig");
 };
+pub const quant = @import("quant/quant.zig");
 pub const memory = struct {
     pub const plan = @import("memory/plan.zig");
 };

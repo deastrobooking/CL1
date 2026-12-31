@@ -65,8 +65,21 @@ const Mm = struct {
     y: Tensor,
     dst: []f32,
     n: usize,
+    gpa: std.mem.Allocator,
     fn scalar(c: Mm) !void {
         try cpu.matmul(c.x, c.y, c.dst);
+        std.mem.doNotOptimizeAway(c.dst.ptr);
+    }
+    fn narrow(c: Mm) !void {
+        try cl1.gemm.mulWith(cl1.gemm.Narrow, c.gpa, .{ .m = c.n, .k = c.n, .n = c.n }, c.x.st.data, c.y.st.data, c.dst, false);
+        std.mem.doNotOptimizeAway(c.dst.ptr);
+    }
+    fn mid(c: Mm) !void {
+        try cl1.gemm.mulWith(cl1.gemm.Mid, c.gpa, .{ .m = c.n, .k = c.n, .n = c.n }, c.x.st.data, c.y.st.data, c.dst, false);
+        std.mem.doNotOptimizeAway(c.dst.ptr);
+    }
+    fn wide(c: Mm) !void {
+        try cl1.gemm.mulWith(cl1.gemm.Wide, c.gpa, .{ .m = c.n, .k = c.n, .n = c.n }, c.x.st.data, c.y.st.data, c.dst, false);
         std.mem.doNotOptimizeAway(c.dst.ptr);
     }
     fn blas(c: Mm) !void {
@@ -83,10 +96,12 @@ const Train = struct {
     w2: Tensor,
     t: Tensor,
     phase: enum { forward, both },
+    policy: cl1.schema.NumericPolicy = .strict,
     grad_bytes: *usize,
     fn run(c: Train) !void {
         var tape = Tape.init(c.gpa);
         defer tape.deinit();
+        tape.policy = c.policy;
         const vx = try tape.leaf(c.x, false);
         const v1 = try tape.leaf(c.w1, true);
         const v2 = try tape.leaf(c.w2, true);
@@ -151,8 +166,12 @@ pub fn main(init: std.process.Init) !void {
         fillSeq(y);
         const out = try gpa.alloc(f32, n * n);
         defer gpa.free(out);
-        const c = Mm{ .x = x, .y = y, .dst = out, .n = n };
+        const c = Mm{ .x = x, .y = y, .dst = out, .n = n, .gpa = gpa };
         const flops: f64 = 2.0 * @as(f64, @floatFromInt(n * n * n));
+        const t4 = try best(9, c, Mm.narrow);
+        const t8 = try best(9, c, Mm.mid);
+        const t16 = try best(9, c, Mm.wide);
+        std.debug.print("  {d:<5} packed incl. pack: 4-lane {d:.1}  8-lane {d:.1}  16-lane {d:.1} GFLOP/s\n", .{ n, flops / t4, flops / t8, flops / t16 });
         const ts = try best(5, c, Mm.scalar);
         if (options.blas) {
             const ref = try gpa.dupe(f32, out);
@@ -188,5 +207,8 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("  forward                      {d:>9.3} ms\n", .{tf / 1e6});
     std.debug.print("  forward + backward           {d:>9.3} ms\n", .{tb / 1e6});
     std.debug.print("  backward / forward           {d:>9.2}x\n", .{(tb - tf) / tf});
+    tc.policy = .fma_allowed;
+    const tfast = try best(9, tc, Train.run);
+    std.debug.print("  forward + backward, fma      {d:>9.3} ms  ({d:.1}x faster)\n", .{ tfast / 1e6, tb / tfast });
     std.debug.print("  gradient payload             {d:>9} bytes  (parameters: {d} bytes)\n", .{ grad_bytes, (64 * 256 + 256 * 16) * 4 });
 }

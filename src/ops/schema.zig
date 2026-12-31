@@ -17,6 +17,8 @@ pub const OpId = enum(u32) {
     tanh = 18,
     matmul = 32,
     sum = 48,
+    softmax_cross_entropy = 49,
+    fake_quant = 56,
     geometric = 64,
 };
 pub const extension_base: u32 = 0x8000_0000;
@@ -28,6 +30,10 @@ pub const Family = enum {
     elementwise_unary,
     matrix_product,
     reduction,
+    /// Fused loss with integer targets as an attribute.
+    fused_loss,
+    /// Quantize-dequantize with a straight-through gradient.
+    quantizer,
     /// Bilinear over a protected trailing coefficient axis (Clifford).
     structured_bilinear,
 };
@@ -81,6 +87,8 @@ pub const registry = [_]Spec{
     .{ .id = .tanh, .name = "tanh", .family = .elementwise_unary, .arity = 1, .saves = .{ .out = true } },
     .{ .id = .matmul, .name = "matmul", .family = .matrix_product, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
     .{ .id = .sum, .name = "sum", .family = .reduction, .arity = 1, .saves = .{} },
+    .{ .id = .softmax_cross_entropy, .name = "softmax_cross_entropy", .family = .fused_loss, .arity = 1, .saves = .{ .in0 = true } },
+    .{ .id = .fake_quant, .name = "fake_quant", .family = .quantizer, .arity = 1, .saves = .{ .in0 = true } },
     .{ .id = .geometric, .name = "geometric", .family = .structured_bilinear, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
 };
 

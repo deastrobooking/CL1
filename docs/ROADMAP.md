@@ -1,83 +1,97 @@
 # Roadmap
 
-Status of the build sequence from [Zig_Engine_Source_Audit.md](Zig_Engine_Source_Audit.md) section 9, with the changes its review recommended. "Built" means implemented in `src/` with tests that pass in Debug and ReleaseSafe on Zig 0.17.1, macOS arm64.
+What is built, what is only a reference, and what comes next. "Built" means implemented in the unified engine (`src/` outside `src/guides/`) with tests that pass in Debug and ReleaseSafe on Zig 0.17.1, macOS arm64.
 
-## Where the two documents meet
+## Two layers of code
 
-The runtime mechanics are representation-agnostic. Structured operations (Clifford, tensor train, scan) reuse the same layout, lifetime, gradient and workspace contracts as dense ones; they add a signature family, not a second runtime. The Clifford product is the first proof: it is a registered op with its own family and differentiates through the same tape as `matmul`.
+- **Guide modules** in `src/guides/`: the complete source from guides 02–06, kept verbatim apart from Zig 0.17 ports. Each is a standalone file with its own tensor types. They are the specification in executable form, and `zig build test` runs all of them (55 tests).
+- **Unified engine** in the rest of `src/`: one set of core types shared by every layer. It reaches the guides' designs incrementally.
 
-## Increments
+The structured operations (Clifford, tensor train, scan) reuse the same layout, lifetime, gradient and workspace contracts as dense ones. They add a signature family, not a second runtime.
 
-| # | Increment | State | Where | Remaining |
-|---|---|---|---|---|
-| 0 | Baseline harness | Built | `bench/baseline.zig` | Allocation counts; record construction and teardown timed separately |
-| 1 | Layout and view maps | Built | `src/core/layout.zig` | Generated random view chains |
-| 2 | Recorded operands, logical cotangents | Built, as part of the tape | `src/autograd/tape.zig` | — |
-| 2.5 | Save masks | Partly | `ops/schema.zig` declares them; `add`/`sub` pullbacks read no payload (tested by poisoning) | The tape still pins every value until `deinit`. Releasing unneeded payloads early is not done |
-| 3 | Tape with value IDs and fan-in | Built | `src/autograd/tape.zig` | Partial gradient targets (today: everything reachable from a trainable leaf) |
-| 4 | Schema and CPU kernels | Partly | `src/ops/` | Separate implementation table; SIMD; axis reductions (`sum` is all-elements only); batched matmul |
-| 4.5 | Scan / loop primitive | Kernel only | `src/research/ssm.zig` | Affine scan with checkpointed reverse pass is tested standalone. Not a tape op; no general `while`; no early exit |
-| — | Structured-op gate | Passed | `src/ops/clifford.zig`, tape test | Rotor and equivariance tests; broadcast over leading axes |
-| 5 | Graph lowering, effects, schedule | Not started | — | All of it |
-| 6 | Workspace planner | Built standalone | `src/memory/plan.zig` | Not connected to execution: nothing derives lifetimes from a graph yet. In-place alias proofs |
-| 7 | Prepared runner, audio thread | Not started | — | All of it, including the publication and backpressure policy |
-| 8 | Compiled backend adapter | Not started | — | All of it |
+## Guide-by-guide status
 
-Not started and not in the audit's sequence: datasets and batching, checkpoint save/load, dtypes other than `f32`, multithreading, fusion.
+| Guide | Design | Unified engine today | Gap |
+|---|---|---|---|
+| 01 Runtime | Layouts, views, ownership | `src/core/` | — |
+| 02 Tape | Logical gradients, epoch-checked ids, partial targets, replace/accumulate, atomic commit | `src/autograd/tape.zig`: logical gradients, version checks, fan-in, view adjoints | No partial targets, no accumulate mode, ids are not epoch-checked, tape is not reusable via `reset` |
+| 03 Ownership | Generational tickets, alias classification, schedule-derived lifetimes, session checks | `src/memory/plan.zig`: placement and an independent verifier | No handles, no alias classifier, lifetimes are supplied by hand |
+| 04 Plans | Graph → fused, scheduled, bound, allocation-free plan | Nothing | All of it |
+| 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`; used by `matmul` and its pullback under `fma_allowed` | Packs on every call (no cached packed weights); worker team not used; bias/ReLU epilogue not used |
+| 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | Nothing | All of it. This is the largest remaining integration |
 
-## Baseline (increment 0)
+Guide 06 is the destination: it already combines guides 02–05 in one file. The unified engine's eager tape allocates on every step and cannot run on an audio thread; guide 06's lowered session can.
 
-Apple M3 Pro, Zig 0.17.1, ReleaseFast, one run of `zig build bench` on 2026-12-31. The engine is single-threaded; Accelerate uses its own threading. Treat these as orders of magnitude, not benchmarks.
+## Built beyond the guides
+
+| Piece | Where | Notes |
+|---|---|---|
+| Operator schema, stable 32-bit ids, numeric policy | `src/ops/schema.zig` | Policy is honoured by `Tape.policy` (`strict` or `fma_allowed`) |
+| Ops: add, sub, mul, neg, relu, tanh, matmul, sum, mean | `src/ops/cpu.zig`, tape | Elementwise ops take any strided layout |
+| Fused softmax cross-entropy | `src/ops/cpu.zig`, tape | Stable log-sum-exp; no probability tensor recorded |
+| Clifford geometric product | `src/ops/clifford.zig`, tape | The structured-op gate: all 64 blade products against a scalar oracle |
+| Linear, MSE, SGD, Adam, AdamW | `src/nn/` | |
+| Quantization core | `src/quant/quant.zig` | One round-half-even function for both paths; fake-quant tape node with masked straight-through gradient; fixed-point multiplier; int8 product with transposed weights |
+| Reference kernels | `src/research/` | Tensor train, latent refinement, optical readout, state-space scan with checkpointed backward (standalone, not tape ops) |
+
+## Baseline
+
+Apple M3 Pro, Zig 0.17.1, ReleaseFast, `zig build bench` on 2026-12-31. The engine is single-threaded; Accelerate uses its own threading and matrix hardware. Orders of magnitude, not benchmarks.
 
 | Measurement | Result |
 |---|---|
-| `add`, contiguous, 2^20 elements | 3,460 M elements/s (15x the per-element oracle) |
-| `add`, row bias / scalar / stride-2 | 3,250–3,380 M elements/s |
-| `add`, reversed | 2,780 M elements/s |
-| `add`, transposed operand | 625 M elements/s (3x the oracle) |
-| `matmul` 256 x 256, scalar | 6.4 GFLOP/s |
-| `matmul` 256 x 256, Accelerate | 1,340 GFLOP/s (211x) |
-| `matmul` 512 x 512, Accelerate vs scalar | 223x |
-| MLP 64-256-16, batch 128: forward | 1.07 ms |
-| Same, forward + backward | 2.10 ms |
+| `add`, contiguous, 2^20 elements | about 3,400 M elements/s (15x the per-element oracle) |
+| `add`, transposed operand | about 625 M elements/s |
+| `matmul` 256 x 256, strict scalar | 6.5 GFLOP/s |
+| `matmul` 256 x 256, packed (guide 05, 8-lane tile, pack included) | 80 GFLOP/s |
+| Same, 4-lane and 16-lane tiles | 59 and 55 GFLOP/s |
+| `matmul` 256 x 256, Accelerate | about 1,400 GFLOP/s |
+| MLP 64-256-16, batch 128, forward + backward, `strict` | 2.13 ms |
+| Same, `fma_allowed` | 0.44 ms (4.8x faster) |
 | Same, gradient payload | 368,648 bytes against 81,920 bytes of parameters |
 
-What this says about priorities:
+Readings: the packed kernel closes a factor of 12 of the matmul gap on one thread. The 8-lane tile wins on this machine even though NEON registers hold 4 lanes, so the default tile is chosen by measurement. Gradient payload is 4.5x the parameters because intermediate gradients live until `Grads.deinit`.
 
-- Elementwise ops are already near memory bandwidth on non-transposed layouts. SIMD work there buys little. The transposed case is the one worth a packing or tiling decision.
-- Matrix product is the performance debt: two orders of magnitude behind the platform BLAS. An optional BLAS kernel behind the implementation table closes most of it for less work than hand-written SIMD.
-- The gradient payload is 4.5x the parameters because intermediate gradients live until `Grads.deinit`. Freeing each one after its last pullback is a small change with a measurable effect.
+## Kernel notes: what was taken and what was changed
 
-## Review items
+The "hard function" kernel notes were used as a specification, not copied. Differences worth knowing:
 
-How each gap in the review of the audit was handled.
+- **Shapes and alignment.** The notes use comptime shapes and 32-byte aligned pointers. The engine uses runtime shapes and unaligned vector loads, as guide 05 does. Comptime-shaped kernels remain an option for the embedded runtime.
+- **Rounding.** The notes' `fakeQuantForward` calls `@round` (half away from zero) while describing half-to-even. `quant.roundHalfEven` is the only rounding used here.
+- **Requantize.** The notes compute `1 << (shift - 1)`, which underflows at `shift = 0`. `quant.Multiplier` normalizes the multiplier so the shift is at least 31.
+- **Int8 product.** The notes' `gemmI8` reads a strided column while its caller passes transposed weights. `quant.gemmI8` takes the transposed layout only.
+- **Straight-through gradient.** The notes pass the gradient everywhere. The tape node zeroes it where the input was clamped, the behaviour the notes name as their PyTorch reference.
+- **LayerNorm backward** in the notes contains a placeholder loop. LayerNorm is not implemented yet.
 
-| Item | Handling |
+Not built from the notes: LayerNorm, conv2d (im2col/col2im), attention, Q-format fixed point, per-channel scales, the calibration loop over a dataset.
+
+## Verification status
+
+The plan in the research notes names four cross-checks. Where this repository stands:
+
+| Gate | State |
 |---|---|
-| Bridge to "beyond dense tensors" | Stated above. The audit's own section 1 is unchanged; the suggested sentence can be added there |
-| Structured-op spike before fusion | Done. All 64 blade products and both derivatives against a scalar oracle, plus finite differences through the tape |
-| 4.1 Control flow | Open. Scan kernel, checkpoint stride and chunk-invariance tests exist; schema fields and lowering do not |
-| 4.2 Numerical policy, dtype promotion | `NumericPolicy` and `promote` defined in `ops/schema.zig`, default `strict`. No plan key exists yet to carry them |
-| 4.3 Multithreaded determinism | Open. Single-threaded today; `sum` accumulates in `f64` in logical order |
-| 4.4 Lower bound not constructive | Done. Adversarial alignment test; `WorkspaceTooSmall` at planning time |
-| 4.5 Audio backpressure | Open (increment 7) |
-| 4.6 View-parent mutation, double save | Done in `core/tensor.zig` tests |
-| 4.7 ID widths | `OpId` and `ValueId` are 32-bit; extension range starts at `0x8000_0000` |
-| 4.8 Version counter | 64-bit, bumped only through `Storage.bump` |
-| 4.9 Zigrad LGPL | Clean-room statement in [THIRD_PARTY.md](THIRD_PARTY.md) |
-| 4.10 Performance baseline | Done, above |
-| 4.11 Experiment vs production | `backward` allocates per call. It does not meet the audio-thread requirement; that is increment 7 |
-| 4.12 Shape polymorphism | Open. The eager tape handles any shape per step; there are no prepared plans to specialize |
-| Strided upstream cotangent | Covered by the permute / stepped-slice / broadcast gradient test |
-| Output aliasing in the record | Tape outputs are always freshly allocated; views are separate recorded values |
-| External probes (GGML, Tinygrad, ZGML) | Open. Not rerun on this machine |
+| Operator gradients against finite differences | Done for every tape op |
+| Kernel parity against an outside reference (PyTorch, tinygrad) | **Not done.** Every reference so far is in-repo: f64 loops, the scalar oracle, Accelerate for matmul |
+| Data rendering / preprocessing parity | Not applicable yet: there is no data pipeline |
+| Training trajectory against a reference run | Not done |
+| Bit-exact quantizer against a Python reference | **Not done.** The quantizer is self-consistent and matches the documented conventions, but has not been compared byte-for-byte with one |
 
-## Suggested order from here
+Until the second and fifth gates exist, "matches PyTorch" is a design intent, not a measured fact.
 
-1. Free intermediate gradients after their last use, and release unneeded saved payloads (finishes 2.5).
-2. Axis reductions, softmax and cross-entropy, then a classification example on real data. This is the shortest path to a useful training suite.
-3. Checkpoint save/load and a dataset/batch iterator.
-4. Optional BLAS `matmul` behind an implementation table (finishes the split in increment 4).
-5. Scan as a tape op using the existing checkpointed kernel (4.5).
-6. Graph capture and lowering, then connect the planner (5 and 6).
-7. Prepared runner and the audio contract (7).
+## Host / target split
+
+The architecture notes propose a host trainer plus a freestanding runtime with a C ABI. Only the host side exists. Not built: the weight blob format, the `runtime/` root, cross-compilation, ONNX export. Whether to write that runtime or export ONNX to an existing MCU compiler (see [THIRD_PARTY.md](THIRD_PARTY.md)) is an open decision that depends on the target MCU.
+
+## Still open from the audit review
+
+Control flow in the tape (4.1), multithreaded determinism (4.3), audio publication and backpressure (4.5), shape polymorphism for prepared plans (4.12), and rerunning the audit's external probes.
+
+## Suggested order
+
+1. **Outside-reference parity harness**: a script that writes golden inputs and outputs from PyTorch or tinygrad, and tests that load them. It is cheap, and everything after it gets checked for free.
+2. **Lower the unified tape to a guide-06 plan**: joint forward/backward schedule, verified workspace, allocation-free session. Brings guides 03, 04 and 06 into the engine in one step and removes per-step allocation.
+3. Bring guide 02's partial targets and accumulate mode into the unified tape.
+4. Weight blob format with a fuzzed reader, then the freestanding int8 runtime for one MLP.
+5. LayerNorm, conv2d, attention, each behind the parity harness.
+6. Scan as a tape op (kernel and checkpointing already exist in `src/research/ssm.zig`).
