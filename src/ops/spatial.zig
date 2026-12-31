@@ -286,6 +286,182 @@ fn pullBlock(comptime L: usize, f: usize, p: Pool, x: []const f32, g: []const f3
     }
 }
 
+/// Convolution, channel bias, 2x2 max pooling and ReLU as one kernel
+/// (the high-performance CNN guide). Outputs are computed in 2x4 tiles of
+/// eight channels, so each tile holds two whole pooling windows, and the raw
+/// feature map is never stored. Each window keeps one byte per channel naming
+/// the tap that won, which is all the backward pass needs besides its output.
+///
+/// The bits equal those of `conv`, a broadcast add, `pool` and relu run one
+/// after another: the tap order, the point where the bias is added and the
+/// first-winner rule are the same.
+pub const ConvPool = struct {
+    c: Conv,
+
+    const V = @Vector(lanes, f32);
+    const Id = @Vector(lanes, u8);
+
+    /// Null unless the channel count and the output grid fit the tiles.
+    pub fn init(c: Conv) ?ConvPool {
+        if (c.co % lanes != 0 or c.oh % 2 != 0 or c.ow % 4 != 0) return null;
+        return .{ .c = c };
+    }
+
+    /// [n, ph, pw, co].
+    pub fn shape(p: ConvPool) [4]usize {
+        return .{ p.c.n, p.c.oh / 2, p.c.ow / 2, p.c.co };
+    }
+
+    pub fn outputs(p: ConvPool) usize {
+        return p.c.n * (p.c.oh / 2) * (p.c.ow / 2) * p.c.co;
+    }
+
+    /// Elements of the zero-padded copy of one image.
+    pub fn tileLen(p: ConvPool) usize {
+        return (p.c.h + 2 * p.c.o.padding) * (p.c.w + 2 * p.c.o.padding) * p.c.ci;
+    }
+
+    /// Elements of one image's reconstructed feature-map gradient.
+    pub fn gradLen(p: ConvPool) usize {
+        return p.c.oh * p.c.ow * p.c.co;
+    }
+
+    fn pad(p: ConvPool, sample: usize, x: []const f32, tile: []f32) void {
+        const c = p.c;
+        const row = c.w * c.ci;
+        const wide = (c.w + 2 * c.o.padding) * c.ci;
+        @memset(tile, 0);
+        for (0..c.h) |r| {
+            const to = (r + c.o.padding) * wide + c.o.padding * c.ci;
+            @memcpy(tile[to..][0..row], x[(sample * c.h + r) * row ..][0..row]);
+        }
+    }
+
+    /// `winners` is null when no backward pass will follow.
+    pub fn forward(p: ConvPool, comptime fused: bool, x: []const f32, w: []const f32, bias: []const f32, out: []f32, winners: ?[]u8, tile: []f32) void {
+        const c = p.c;
+        const s = c.o.stride;
+        const d = c.o.dilation;
+        const wide = c.w + 2 * c.o.padding;
+        const down = s * wide * c.ci;
+        const right = s * c.ci;
+        const pw = c.ow / 2;
+        for (0..c.n) |sample| {
+            p.pad(sample, x, tile);
+            for (0..c.oh / 2) |u| {
+                for (0..c.ow / 4) |v| {
+                    var f: usize = 0;
+                    while (f < c.co) : (f += lanes) {
+                        var acc: [8]V = @splat(@splat(0));
+                        for (0..c.kh) |r| {
+                            for (0..c.kw) |q| {
+                                for (0..c.ci) |channel| {
+                                    const k: V = w[((r * c.kw + q) * c.ci + channel) * c.co + f ..][0..lanes].*;
+                                    const base = ((2 * u * s + r * d) * wide + 4 * v * s + q * d) * c.ci + channel;
+                                    inline for (0..8) |t| {
+                                        const pixel: V = @splat(tile[base + (t / 4) * down + (t % 4) * right]);
+                                        acc[t] = mulAdd(fused, V, pixel, k, acc[t]);
+                                    }
+                                }
+                            }
+                        }
+                        const shift: V = bias[f..][0..lanes].*;
+                        inline for (0..2) |half| {
+                            var best = acc[2 * half] + shift;
+                            var id: Id = @splat(0);
+                            inline for (.{ 1, 4, 5 }, 1..) |offset, tap| {
+                                const next = acc[2 * half + offset] + shift;
+                                const gt = next > best;
+                                best = @select(f32, gt, next, best);
+                                id = @select(u8, gt, @as(Id, @splat(tap)), id);
+                            }
+                            const at = ((sample * (c.oh / 2) + u) * pw + 2 * v + half) * c.co + f;
+                            const zero: V = @splat(0);
+                            out[at..][0..lanes].* = @select(f32, best > zero, best, zero);
+                            if (winners) |ids| ids[at..][0..lanes].* = id;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Adds the filter and bias gradients, from the gradient `dp` of the
+    /// pooled output. One image's feature-map gradient is rebuilt at a time.
+    pub fn backward(p: ConvPool, comptime fused: bool, x: []const f32, out: []const f32, winners: []const u8, dp: []const f32, dw: ?[]f32, db: ?[]f32, tile: []f32, grad: []f32) void {
+        const c = p.c;
+        const ph = c.oh / 2;
+        const pw = c.ow / 2;
+        const zero: V = @splat(0);
+        for (0..c.n) |sample| {
+            // The windows are disjoint and cover the map, so every element is
+            // written and nothing needs to be cleared first.
+            for (0..ph) |i| {
+                for (0..pw) |j| {
+                    var f: usize = 0;
+                    while (f < c.co) : (f += lanes) {
+                        const at = ((sample * ph + i) * pw + j) * c.co + f;
+                        const active = @as(V, out[at..][0..lanes].*) > zero;
+                        const id: Id = winners[at..][0..lanes].*;
+                        const g: V = dp[at..][0..lanes].*;
+                        const routed = @select(f32, active, g, zero);
+                        inline for (0..4) |tap| {
+                            const to = ((2 * i + tap / 2) * c.ow + 2 * j + tap % 2) * c.co + f;
+                            grad[to..][0..lanes].* = @select(f32, id == @as(Id, @splat(tap)), routed, zero);
+                        }
+                    }
+                }
+            }
+            if (dw) |d| {
+                p.pad(sample, x, tile);
+                for (0..c.kh) |r| {
+                    var f: usize = 0;
+                    while (f < c.co) : (f += lanes) {
+                        for (0..c.ci) |channel| {
+                            var q: usize = 0;
+                            while (q < c.kw) {
+                                // Adjacent filter columns share each gradient load.
+                                const width = @min(c.kw - q, 5);
+                                switch (width) {
+                                    inline 1...5 => |count| p.columns(fused, count, r, q, channel, f, tile, grad, d),
+                                    else => unreachable,
+                                }
+                                q += width;
+                            }
+                        }
+                    }
+                }
+            }
+            if (db) |d| {
+                for (0..c.oh * c.ow) |position| {
+                    const g = grad[position * c.co ..][0..c.co];
+                    for (d, g) |*sum, value| sum.* += value;
+                }
+            }
+        }
+    }
+
+    fn columns(p: ConvPool, comptime fused: bool, comptime count: usize, r: usize, q: usize, channel: usize, f: usize, tile: []const f32, grad: []const f32, dw: []f32) void {
+        const c = p.c;
+        const s = c.o.stride;
+        const d = c.o.dilation;
+        const wide = c.w + 2 * c.o.padding;
+        var acc: [count]V = undefined;
+        inline for (0..count) |t| acc[t] = dw[((r * c.kw + q + t) * c.ci + channel) * c.co + f ..][0..lanes].*;
+        for (0..c.oh) |i| {
+            for (0..c.ow) |j| {
+                const g: V = grad[(i * c.ow + j) * c.co + f ..][0..lanes].*;
+                const base = ((i * s + r * d) * wide + j * s + q * d) * c.ci + channel;
+                inline for (0..count) |t| {
+                    const pixel: V = @splat(tile[base + t * d * c.ci]);
+                    acc[t] = mulAdd(fused, V, pixel, g, acc[t]);
+                }
+            }
+        }
+        inline for (0..count) |t| dw[((r * c.kw + q + t) * c.ci + channel) * c.co + f ..][0..lanes].* = acc[t];
+    }
+};
+
 const T = std.testing;
 
 fn dims(shape: []const usize) Layout {
@@ -429,4 +605,97 @@ test "pooling keeps channels apart, in vector blocks and in the tail" {
             try T.expectEqual(want, y[((n * 2 + i) * 3 + j) * 11 + ch]);
         };
     }
+}
+
+// The unfused kernels, one after another, are the oracle.
+test "fused convolution and pooling equals the separate kernels bit for bit" {
+    const Case = struct { h: usize, w: usize, ci: usize, kh: usize, kw: usize, co: usize, o: ConvOptions };
+    const a = T.allocator;
+    for ([_]Case{
+        .{ .h = 4, .w = 8, .ci = 1, .kh = 3, .kw = 3, .co = 8, .o = .{ .padding = 1 } },
+        // Two channel blocks, several input channels, more than five columns.
+        .{ .h = 6, .w = 8, .ci = 3, .kh = 1, .kw = 7, .co = 16, .o = .{ .padding = 3 } },
+        .{ .h = 7, .w = 13, .ci = 2, .kh = 3, .kw = 2, .co = 8, .o = .{ .stride = 2, .padding = 2, .dilation = 2 } },
+    }) |case| {
+        const conv_shape = try Conv.init(dims(&.{ 3, case.h, case.w, case.ci }), dims(&.{ case.kh, case.kw, case.ci, case.co }), case.o);
+        const p = ConvPool.init(conv_shape).?;
+        const c = p.c;
+        const pooled = try Pool.init(dims(&c.shape()), .{ .size = 2, .stride = 2 });
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const m = arena.allocator();
+        const nx = 3 * case.h * case.w * case.ci;
+        const nw = case.kh * case.kw * case.ci * case.co;
+        const x = try m.alloc(f32, nx);
+        const w = try m.alloc(f32, nw);
+        const bias = try m.alloc(f32, case.co);
+        const dp = try m.alloc(f32, p.outputs());
+        var prng = std.Random.DefaultPrng.init(case.co * 31 + case.h);
+        const r = prng.random();
+        for (x) |*v| v.* = r.floatNorm(f32);
+        // One image of zeros: every window ties, at positive, zero and
+        // negative biases.
+        @memset(x[0 .. nx / 3], 0);
+        for (w) |*v| v.* = r.floatNorm(f32);
+        for (bias, 0..) |*v, i| v.* = @as(f32, @floatFromInt(i % 3)) - 1;
+        for (dp) |*v| v.* = r.floatNorm(f32);
+
+        inline for (.{ false, true }) |fused| {
+            const ny = 3 * c.oh * c.ow * c.co;
+            const y = try m.alloc(f32, ny);
+            conv(fused, c, x, w, y);
+            for (y, 0..) |*v, i| v.* += bias[i % c.co];
+            const want = try m.alloc(f32, p.outputs());
+            pool(pooled, y, want);
+            for (want) |*v| v.* = if (v.* > 0) v.* else 0;
+            const gated = try m.dupe(f32, dp);
+            for (gated, want) |*g, v| g.* = if (v > 0) g.* else 0;
+            const dy = try m.alloc(f32, ny);
+            @memset(dy, 0);
+            poolPull(pooled, y, gated, dy);
+            const dw = try m.alloc(f32, nw);
+            const db = try m.alloc(f32, case.co);
+            @memset(dw, 0);
+            @memset(db, 0);
+            convWeightPull(fused, c, x, dy, dw);
+            for (dy, 0..) |g, i| db[i % c.co] += g;
+
+            const tile = try m.alloc(f32, p.tileLen());
+            const grad = try m.alloc(f32, p.gradLen());
+            const out = try m.alloc(f32, p.outputs());
+            const winners = try m.alloc(u8, p.outputs());
+            const got_w = try m.alloc(f32, nw);
+            const got_b = try m.alloc(f32, case.co);
+            @memset(got_w, 0);
+            @memset(got_b, 0);
+            p.forward(fused, x, w, bias, out, winners, tile);
+            try T.expectEqualSlices(f32, want, out);
+            p.backward(fused, x, out, winners, dp, got_w, got_b, tile, grad);
+            try T.expectEqualSlices(f32, dw, got_w);
+            try T.expectEqualSlices(f32, db, got_b);
+            // Without a backward pass nothing is recorded, same output.
+            p.forward(fused, x, w, bias, out, null, tile);
+            try T.expectEqualSlices(f32, want, out);
+        }
+    }
+}
+
+test "the bias is added before the winner is chosen" {
+    // Raw values 0 and 1 both round to 2^24 once biased: the first must win.
+    const c = try Conv.init(dims(&.{ 1, 2, 4, 1 }), dims(&.{ 1, 1, 1, 8 }), .{});
+    const p = ConvPool.init(c).?;
+    const x = [_]f32{ 0, 1, 0, 0, 0, 0, 0, 0 };
+    var out: [16]f32 = undefined;
+    var ids: [16]u8 = undefined;
+    var tile: [8]f32 = undefined;
+    p.forward(true, &x, &@as([8]f32, @splat(1)), &@as([8]f32, @splat(1 << 24)), &out, &ids, &tile);
+    try T.expectEqual(@as(f32, 1 << 24), out[0]);
+    try T.expectEqual(@as(u8, 0), ids[0]);
+}
+
+test "shapes the tiles cannot cover are not fused" {
+    const odd = try Conv.init(dims(&.{ 1, 3, 8, 1 }), dims(&.{ 1, 1, 1, 8 }), .{});
+    const narrow = try Conv.init(dims(&.{ 1, 4, 6, 1 }), dims(&.{ 1, 1, 1, 8 }), .{});
+    const channels = try Conv.init(dims(&.{ 1, 4, 8, 1 }), dims(&.{ 1, 1, 1, 6 }), .{});
+    for ([_]Conv{ odd, narrow, channels }) |c| try T.expect(ConvPool.init(c) == null);
 }

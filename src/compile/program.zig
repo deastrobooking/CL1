@@ -15,6 +15,7 @@ const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
 const gemm = @import("../ops/gemm.zig");
+const spatial = @import("../ops/spatial.zig");
 const schema = @import("../ops/schema.zig");
 const memory = @import("../memory/plan.zig");
 const autograd = @import("../autograd/tape.zig");
@@ -81,6 +82,8 @@ pub const Node = struct {
 pub const Lifetime = struct {
     value: u32,
     grad: bool,
+    /// The pooling winners of node `value`, not a value's payload.
+    winners: bool = false,
     birth: u32,
     /// Exclusive: the bytes may be reused from this step on.
     end: u32,
@@ -96,7 +99,14 @@ pub const Instr = union(enum) {
     zero: u32,
     seed: u32,
     pull: u32,
+    /// conv2d, channel bias, 2x2 max pooling and ReLU into `out`.
+    conv_pool: ConvPool,
+    /// The filter and bias gradients of one `conv_pool`.
+    conv_pool_pull: ConvPool,
 };
+
+/// `node` is the convolution; `bias` and `out` are values.
+pub const ConvPool = struct { node: u32, bias: u32, out: u32 };
 
 pub const Program = struct {
     arena: std.heap.ArenaAllocator,
@@ -110,6 +120,9 @@ pub const Program = struct {
     /// The instructions before the backward pass: `code[0..forward]`.
     forward: usize,
     lifetimes: []Lifetime,
+    /// Per node: where a `conv_pool` keeps its one byte per pooled element,
+    /// in f32 elements of the workspace. Null without a backward pass.
+    winners_at: []?usize,
     targets: []u32,
     /// f32 elements a session must provide: planned buffers, then scratch.
     workspace_len: usize,
@@ -245,8 +258,28 @@ pub const Program = struct {
         const done = try t.alloc(bool, nodes.len);
         @memset(done, false);
         var fused: usize = 0;
+        // At the ReLU that ends a fused convolution: what to pull through it.
+        const tail = try t.alloc(?ConvPool, nodes.len);
+        @memset(tail, null);
+        const folded = try t.alloc(bool, nodes.len);
+        @memset(folded, false);
         for (nodes, 0..) |n, j| {
             if (!live[n.out] or n.op == .view or done[j]) continue;
+            // The image may not need a gradient: that path is not fused.
+            if (opts.fusion and n.op == .conv2d and !path[n.in[0]]) {
+                if (matchConvPool(nodes, values, uses, consumer, n)) |m| {
+                    if (producer[m.bias] == null or producer[m.bias].? < j) {
+                        for ([_]u32{ n.out, nodes[m.add].out, nodes[m.pool].out }) |v| values[v].kind = .elided;
+                        for ([_]u32{ m.add, m.pool, m.relu }) |k| done[k] = true;
+                        const op = ConvPool{ .node = @intCast(j), .bias = m.bias, .out = nodes[m.relu].out };
+                        tail[m.relu] = op;
+                        for ([_]u32{ @intCast(j), m.add, m.pool }) |k| folded[k] = true;
+                        try code.append(a, .{ .conv_pool = op });
+                        fused += 1;
+                        continue;
+                    }
+                }
+            }
             if (opts.fusion and n.op == .binary and n.op.binary == .mul) {
                 if (matchAddend(nodes, values, uses, consumer, n)) |m| {
                     // The addend must already exist where the mul runs.
@@ -293,7 +326,16 @@ pub const Program = struct {
             while (i > 0) {
                 i -= 1;
                 const n = nodes[i];
-                if (!active[n.out]) continue;
+                if (!active[n.out] or folded[i]) continue;
+                if (tail[i]) |op| {
+                    for ([_]u32{ nodes[op.node].in[1], op.bias }) |s| {
+                        if (!path[s] or defined[s]) continue;
+                        defined[s] = true;
+                        try code.append(a, .{ .zero = s });
+                    }
+                    try code.append(a, .{ .conv_pool_pull = op });
+                    continue;
+                }
                 const arity: usize = if (n.op.isBinary()) 2 else 1;
                 for (n.in[0..arity]) |s| {
                     if (!path[s] or defined[s]) continue;
@@ -304,7 +346,9 @@ pub const Program = struct {
             }
         };
 
-        const lifetimes = try a.alloc(Lifetime, 2 * tv.len);
+        const lifetimes = try a.alloc(Lifetime, 2 * tv.len + nodes.len);
+        const winners_at = try a.alloc(?usize, nodes.len);
+        @memset(winners_at, null);
         var p = Program{
             .arena = arena,
             .policy = tape.policy,
@@ -315,6 +359,7 @@ pub const Program = struct {
             .code = code.items,
             .forward = forward,
             .lifetimes = lifetimes,
+            .winners_at = winners_at,
             .targets = targets,
             .workspace_len = 0,
             .scratch_at = 0,
@@ -337,6 +382,45 @@ pub const Program = struct {
         if (add.op != .binary or add.op.binary != .add) return null;
         if (!values[add.out].l.sameShape(values[m].l)) return null;
         return .{ .add = add_i, .addend = if (add.in[0] == m) add.in[1] else add.in[0] };
+    }
+
+    const Block = struct { add: u32, bias: u32, pool: u32, relu: u32 };
+
+    /// conv2d -> add(channel bias) -> 2x2 max pool -> relu, with no other use
+    /// of anything in between, on a shape the fused kernel covers. The filter
+    /// and bias must be used only here, so gradients accumulate in one order.
+    fn matchConvPool(nodes: []const Node, values: []const Value, uses: []const u32, consumer: []const u32, c: Node) ?Block {
+        const single = struct {
+            fn of(vs: []const Value, us: []const u32, v: u32) bool {
+                return us[v] == 1 and !vs[v].output;
+            }
+        }.of;
+        if (!single(values, uses, c.out) or uses[c.in[1]] != 1) return null;
+        const add_i = consumer[c.out];
+        const add = nodes[add_i];
+        if (add.op != .binary or add.op.binary != .add or !single(values, uses, add.out)) return null;
+        const bias = if (add.in[0] == c.out) add.in[1] else add.in[0];
+        const b = values[bias].l;
+        const raw = values[c.out].l;
+        if (bias == c.out or bias == c.in[1] or uses[bias] != 1 or b.rank != 1 or b.d[0] != raw.d[3]) return null;
+        if (!values[add.out].l.sameShape(raw)) return null;
+        const pool_i = consumer[add.out];
+        const pool = nodes[pool_i];
+        if (pool.op != .pool2d or pool.op.pool2d.kind != .max or pool.op.pool2d.size != 2 or pool.op.pool2d.stride != 2) return null;
+        if (!single(values, uses, pool.out)) return null;
+        const relu_i = consumer[pool.out];
+        const relu = nodes[relu_i];
+        if (relu.op != .unary or relu.op.unary != .relu) return null;
+        const shape = spatial.Conv.init(values[c.in[0]].l, values[c.in[1]].l, c.op.conv2d) catch return null;
+        if (spatial.ConvPool.init(shape) == null) return null;
+        return .{ .add = add_i, .bias = bias, .pool = pool_i, .relu = relu_i };
+    }
+
+    /// The kernel of the fused convolution at `op.node`.
+    pub fn convPool(p: *const Program, op: ConvPool) !spatial.ConvPool {
+        const node = p.nodes[op.node];
+        const c = try spatial.Conv.init(p.values[node.in[0]].l, p.values[node.in[1]].l, node.op.conv2d);
+        return spatial.ConvPool.init(c).?;
     }
 
     const Match = struct { add: u32, bias: u32, relu: ?u32 };
@@ -363,7 +447,7 @@ pub const Program = struct {
         return match;
     }
 
-    const Buffer = struct { value: u32, grad: bool };
+    const Buffer = struct { value: u32, grad: bool, winners: bool = false };
 
     /// Derives every buffer's lifetime from the schedule, places them, checks
     /// the placement independently, and sizes the scratch region.
@@ -401,6 +485,15 @@ pub const Program = struct {
             }
         };
         var life = Life{ .p = p, .t = t, .items = &items, .owners = &owners, .primal = primal, .grad = grad };
+        // Winners are kept only for a convolution that is pulled through.
+        const winners = try t.alloc(?u32, p.nodes.len);
+        @memset(winners, null);
+        const pulled = try t.alloc(bool, p.nodes.len);
+        @memset(pulled, false);
+        for (p.code) |instr| switch (instr) {
+            .conv_pool_pull => |op| pulled[op.node] = true,
+            else => {},
+        };
 
         var scratch: usize = 0;
         for (p.code, 0..) |instr, step| {
@@ -425,6 +518,27 @@ pub const Program = struct {
                     try life.touch(node.in[1], false);
                     try life.touch(f.addend, false);
                     try life.touch(f.out, false);
+                },
+                .conv_pool => |op| {
+                    const node = p.nodes[op.node];
+                    try life.touch(node.in[0], false);
+                    try life.touch(node.in[1], false);
+                    try life.touch(op.bias, false);
+                    try life.touch(op.out, false);
+                    if (pulled[op.node]) {
+                        winners[op.node] = @intCast(items.items.len);
+                        const bytes = (try p.convPool(op)).outputs();
+                        try items.append(t, .{ .birth = life.step, .end = life.step + 1, .size = std.mem.alignForward(usize, bytes, @sizeOf(f32)), .alignment = alignment });
+                        try owners.append(t, .{ .value = op.node, .grad = false, .winners = true });
+                    }
+                },
+                .conv_pool_pull => |op| {
+                    const node = p.nodes[op.node];
+                    try life.touch(op.out, true);
+                    for ([_]u32{ node.in[1], op.bias }) |v| if (path[v]) try life.touch(v, true);
+                    try life.touch(node.in[0], false);
+                    try life.touch(op.out, false);
+                    items.items[winners[op.node].?].end = life.step + 1;
                 },
                 .zero => |k| try life.touch(k, true),
                 .seed => |k| try life.touch(k, true),
@@ -462,11 +576,11 @@ pub const Program = struct {
         try memory.verify(items.items, placement.offsets, placement.peak);
         p.lifetimes = p.lifetimes[0..items.items.len];
         for (p.lifetimes, owners.items, items.items) |*l, o, it| {
-            l.* = .{ .value = o.value, .grad = o.grad, .birth = it.birth, .end = it.end };
+            l.* = .{ .value = o.value, .grad = o.grad, .winners = o.winners, .birth = it.birth, .end = it.end };
         }
         for (owners.items, placement.offsets) |o, at| {
             const elems = at / @sizeOf(f32);
-            if (o.grad) p.values[o.value].grad_at = elems else p.values[o.value].primal_at = elems;
+            if (o.winners) p.winners_at[o.value] = elems else if (o.grad) p.values[o.value].grad_at = elems else p.values[o.value].primal_at = elems;
         }
         const step = alignment / @sizeOf(f32);
         p.peak_bytes = placement.peak;
@@ -509,6 +623,15 @@ pub const Program = struct {
                 const n = y.l.d[1];
                 if (p.policy == .strict) return n + slack;
                 return x.count + y.count + n + try pack(k, n) + 4 * slack;
+            },
+            .conv_pool, .conv_pool_pull => |op| {
+                const node = p.nodes[op.node];
+                const x = p.values[node.in[0]];
+                const kernel = try p.convPool(op);
+                // Dense copies of strided operands, then one image's tiles.
+                const tile = x.count + kernel.tileLen() + 2 * slack;
+                if (instr == .conv_pool) return tile + p.values[node.in[1]].count + p.values[op.bias].count + 2 * slack;
+                return tile + kernel.gradLen() + slack;
             },
             .mul_add, .zero, .seed => return 0,
         }

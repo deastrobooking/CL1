@@ -632,3 +632,44 @@ test "layer norm, softmax and scan programs equal the eager tape" {
         try parity(sequence, sequence_shapes, &.{1}, policy, 0);
     }
 }
+
+// { x[2,4,8,2], k[3,3,2,8], b[8], w[64,5] }
+const block_shapes: []const []const usize = &.{ &.{ 2, 4, 8, 2 }, &.{ 3, 3, 2, 8 }, &.{8}, &.{ 64, 5 } };
+
+fn blockOf(t: *Tape, v: []const ValueId, x: ValueId) !ValueId {
+    const u = try t.add(try t.conv2d(x, v[1], .{ .padding = 1 }), v[2]);
+    return t.relu(try t.pool2d(u, .{ .size = 2, .stride = 2 }));
+}
+
+fn classify(t: *Tape, v: []const ValueId, p: ValueId) !ValueId {
+    return t.softmaxCrossEntropy(try t.matmul(try t.reshape(p, &.{ 2, 64 }), v[3]), &.{ 4, 1 });
+}
+
+fn block(t: *Tape, v: []const ValueId) !ValueId {
+    return classify(t, v, try blockOf(t, v, v[0]));
+}
+
+fn blockOfStrided(t: *Tape, v: []const ValueId) !ValueId {
+    // A transposed image is strided, so the block reads a copy from scratch.
+    return classify(t, v, try blockOf(t, v, try t.permute2(v[0], 1, 2)));
+}
+
+fn sharedBias(t: *Tape, v: []const ValueId) !ValueId {
+    // The bias has a second use, so the block stays unfused.
+    return t.add(try block(t, v), try t.sum(v[2]));
+}
+
+test "a fused convolution block equals the eager tape" {
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        try parity(block, block_shapes, &.{ 1, 2, 3 }, policy, 1);
+        // Only one of the two gradients wanted.
+        try parity(block, block_shapes, &.{1}, policy, 1);
+        try parity(block, block_shapes, &.{2}, policy, 1);
+        // Neither: the block runs forward only and keeps no winners.
+        try parity(block, block_shapes, &.{3}, policy, 1);
+        try parity(blockOfStrided, block_shapes, &.{ 1, 2 }, policy, 1);
+        // An image that needs a gradient, or a second use, prevents fusion.
+        try parity(block, block_shapes, &.{ 0, 1, 2 }, policy, 0);
+        try parity(sharedBias, block_shapes, &.{ 1, 2 }, policy, 0);
+    }
+}

@@ -21,7 +21,8 @@ The structured operations (Clifford, tensor train, scan) reuse the same layout, 
 | 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | `src/compile/`, over all tape ops, with SGD and Adam / AdamW | — |
 | 07 Training state | Groups, schedules, clipping, weighted accumulation, transactional step, checkpoints | `src/train/`: runtime-sized, parameters stay in the session's tensors; same bytes as the guide's module | The data stream position is one `rng` word; the caller defines what it means |
 | 08 MNIST | IDX loading, masked batches, validation selection, held-out test | `examples/train_mnist.zig`, `src/data/idx.zig`, ignored labels, `Session.forward` | Single-threaded |
-| 09 CNN | NHWC convolution, max and average pooling with gradients, compiled into the plan | `src/ops/spatial.zig` (runtime geometry: stride, padding, dilation), `Tape.conv2d` / `pool2d`, `--cnn` | No fusion of bias, pooling and ReLU; workspace is 3,211,280 floats against the guide's 2,611,200; single-threaded; symmetric zero padding only |
+| 09 CNN | NHWC convolution, max and average pooling with gradients, compiled into the plan | `src/ops/spatial.zig` (runtime geometry: stride, padding, dilation), `Tape.conv2d` / `pool2d`, `--cnn` | Single-threaded; symmetric zero padding only |
+| 10 Fast CNN kernels | Tiled convolution fused with bias, ReLU and pooling; compact winners; bounded backward | A program lowers conv2d, channel bias, 2x2 max pool, ReLU into `conv_pool` / `conv_pool_pull` (`spatial.ConvPool`), bit for bit equal to the eager tape | Only when the channel count is a multiple of 8, the output height even, its width a multiple of 4, and the image needs no gradient; other convolutions use the untiled kernel. No im2col variants or two-bit winners |
 
 The unified engine's eager tape still allocates on every step. A `Session` does not allocate after `bind`, which is the path for a real-time thread; no audio-thread harness exists to prove the timing side.
 
@@ -30,6 +31,10 @@ The unified engine's eager tape still allocates on every step. A `Session` does 
 2026-12-31, Apple M3 Pro, `zig build mnist` (ReleaseSafe, `strict`), about 29 s including the build. Validation cross-entropy after epochs 1 to 8: 0.225704, 0.170623, 0.142461, 0.132369, 0.123406, 0.120731, 0.117783, 0.116644. Epoch 8 was selected. Test cross-entropy 0.093580, accuracy 97.17% (9717 / 10000). These equal the figures guide 08 reports. That agreement is between two Zig implementations of one design, not with an outside framework.
 
 The same day, `zig build mnist -- --cnn` (`fma_allowed`), about 80 s including the build: epoch 8 selected, validation cross-entropy 0.064500, test cross-entropy 0.047448, accuracy 98.42% (9842 / 10000). The confusion matrix is identical to guide 09's. Its cross-entropies (0.064514 and 0.047451, measured on x86) differ from these in the fifth or sixth decimal.
+
+## Fused convolution
+
+2026-12-31, Apple M3 Pro, `zig build mnist -- --cnn` (ReleaseSafe, `fma_allowed`), whole run including validation, three alternating rounds with fusion off and on: 74.4, 86.9, 81.7 s unfused and 38.9, 42.0, 31.2 s fused. The machine was not idle and no kernel was timed on its own. The best checkpoint is byte for byte the same either way. Planned workspace fell from 3,211,280 floats (12.8 MB) to 1,122,432 (4.5 MB), and the program from 26 instructions to 17.
 
 ## Built beyond the guides
 
@@ -125,5 +130,5 @@ Control flow in the tape (4.1), multithreaded determinism (4.3), audio publicati
 2. A batch axis for matmul, then batched attention and a small transformer block.
 3. Reference outputs from PyTorch for the gates NumPy covers now, and for pooling.
 4. Convolution in the int8 runtime; per-channel scales in the blob.
-5. Tune the team threshold by measurement on an idle machine; faster convolution kernels, measured.
+5. Tune the team threshold by measurement on an idle machine; tiling for the unfused convolution, and per-kernel timings in the bench.
 6. The checkpointed scan as the backward of the scan node, for long sequences.

@@ -9,7 +9,7 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 202 tests: the engine, the guide modules, the int8 runtime and the MNIST application
+tools/zig build test                          # 206 tests: the engine, the guide modules, the int8 runtime and the MNIST application
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then int8 export and integer-only inference
@@ -117,6 +117,8 @@ const codes = try model.run(input_codes, &scratch);  // integers only, no alloca
 
 `tools/zig build mnist -- [directory] [--cnn] [--strict | --fma]` is the application of guides 08 and 09: a 784-64-10 network, or with `--cnn` a convolutional one (5x5 convolution to 8 channels, 2x2 max pooling, ReLU, linear classifier). Both use a 55000/5000 split, the best validation checkpoint kept and restored, and the test set read only after that choice. The data is not in the repository. Unpack the four IDX files into `data/mnist/` (ignored by git); the guide lists where to get them and their checksums. The checkpoint (`mnist-best.bin` or `cnn-best.bin`) is written beside them.
 
+A prepared program fuses the convolution, channel bias, max pooling and ReLU of the CNN into one kernel (guide 10). Its results are bit for bit those of the separate operations.
+
 | | dense | convolutional |
 |---|---|---|
 | Parameters | 50,890 | 15,898 |
@@ -158,6 +160,7 @@ const codes = try model.run(input_codes, &scratch);  // integers only, no alloca
 | 07 | [Zig_Optimizers_and_Training_State.md](docs/Zig_Optimizers_and_Training_State.md) | `g07_optim.zig` | Yes: `src/train/`, same checkpoint format |
 | 08 | [Zig_MNIST_Training.md](docs/Zig_MNIST_Training.md) | — | Yes: `examples/train_mnist.zig` and `src/data/`, rebuilt on the unified engine; it reproduces the guide's reported losses and accuracies |
 | 09 | [Zig_MNIST_CNN.md](docs/Zig_MNIST_CNN.md) | — | Yes: `src/ops/spatial.zig`, `conv2d` / `pool2d` in the tape and programs, `--cnn` in the MNIST application; same confusion matrix as the guide |
+| 10 | [Zig_High_Performance_CNN_Kernels.md](docs/Zig_High_Performance_CNN_Kernels.md) | — | Partly: the 2x4 tiled, fused block with byte winners and one-image backward. Not the im2col variants or two-bit winners |
 
 ## Porting note
 

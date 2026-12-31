@@ -11,6 +11,7 @@ const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
 const gemm = @import("../ops/gemm.zig");
+const spatial = @import("../ops/spatial.zig");
 const optim = @import("../nn/optim.zig");
 const autograd = @import("../autograd/tape.zig");
 const training = @import("../train/optimizer.zig");
@@ -387,9 +388,21 @@ pub const Session = struct {
         try gemm.mulPacked(s.team, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, cache.packed_form.?, revision, row, relu, s.stores[out].data);
     }
 
+    /// The byte-per-element winner buffer of the fused convolution `node`.
+    fn winners(s: *Session, node: u32) ![]u8 {
+        const c = try spatial.Conv.init(s.p.values[s.p.nodes[node].in[0]].l, s.p.values[s.p.nodes[node].in[1]].l, s.p.nodes[node].op.conv2d);
+        const bytes = std.mem.sliceAsBytes(s.work[s.p.winners_at[node].?..]);
+        return bytes[0..spatial.ConvPool.init(c).?.outputs()];
+    }
+
     fn poison(s: *Session, at: usize) void {
         for (s.p.lifetimes) |l| {
             if (l.end != at) continue;
+            if (l.winners) {
+                // As bytes, an impossible winner: a stale read finds no tap.
+                @memset(s.winners(l.value) catch unreachable, 0xff);
+                continue;
+            }
             const v = s.p.values[l.value];
             const base = if (l.grad) v.grad_at.? else v.primal_at.?;
             @memset(s.work[base..][0..v.count], std.math.nan(f32));
@@ -422,6 +435,34 @@ pub const Session = struct {
             .mul_add => |f| {
                 const node = s.p.nodes[f.node];
                 try cpu.mulAdd(s.tensor(node.in[0]), s.tensor(node.in[1]), s.tensor(f.addend), s.stores[f.out].data);
+            },
+            .conv_pool => |op| {
+                const node = s.p.nodes[op.node];
+                const kernel = try s.p.convPool(op);
+                const x = try cpu.Dense.of(scratch, s.tensor(node.in[0]));
+                const w = try cpu.Dense.of(scratch, s.tensor(node.in[1]));
+                const bias = try cpu.Dense.of(scratch, s.tensor(op.bias));
+                const tile = try scratch.alloc(f32, kernel.tileLen());
+                const ids = if (s.p.winners_at[op.node] != null) try s.winners(op.node) else null;
+                const out = s.stores[op.out].data;
+                if (s.p.policy == .strict) {
+                    kernel.forward(false, x.data, w.data, bias.data, out, ids, tile);
+                } else kernel.forward(true, x.data, w.data, bias.data, out, ids, tile);
+            },
+            .conv_pool_pull => |op| {
+                const node = s.p.nodes[op.node];
+                const kernel = try s.p.convPool(op);
+                const x = try cpu.Dense.of(scratch, s.tensor(node.in[0]));
+                const tile = try scratch.alloc(f32, kernel.tileLen());
+                const grad = try scratch.alloc(f32, kernel.gradLen());
+                const ids = try s.winners(op.node);
+                const out = s.stores[op.out].data;
+                const dp = s.gradOf(op.out).?;
+                const dw = s.gradOf(node.in[1]);
+                const db = s.gradOf(op.bias);
+                if (s.p.policy == .strict) {
+                    kernel.backward(false, x.data, out, ids, dp, dw, db, tile, grad);
+                } else kernel.backward(true, x.data, out, ids, dp, dw, db, tile, grad);
             },
             .zero => |k| @memset(s.gradOf(k).?, 0),
             .seed => |k| s.gradOf(k).?[0] = 1,
