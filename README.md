@@ -1,6 +1,6 @@
 # CL1
 
-A native Zig engine for model training and predictable inference. No Python, no package dependencies: `zig build test` is the entry point.
+A native Zig engine for model training and predictable inference. No package dependencies, and no Python at build or test time: `zig build test` is the entry point.
 
 The design comes from the engineering guides in [docs/](docs/). Each guide carries a complete standalone Zig module. This repository keeps those modules in-tree as tested references and builds one unified engine from them.
 
@@ -9,10 +9,11 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 180 tests: the engine, the guide modules and the MNIST application
+tools/zig build test                          # 202 tests: the engine, the guide modules, the int8 runtime and the MNIST application
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
-tools/zig build classify                      # softmax classifier, then an int8 weight check
+tools/zig build classify                      # softmax classifier, then int8 export and integer-only inference
+tools/zig build runtime                       # the int8 runtime as a static library for a bare-metal Cortex-M4
 tools/zig build mnist                         # train and test on MNIST (needs the data, see below)
 tools/zig build bench                         # baseline performance numbers
 ```
@@ -87,6 +88,31 @@ try session.save(&opt, &.{ w_id, b_id }, io, dir, "state.bin");
 
 `session.forward()` runs only the forward half of a training program, for validation. A class target of `cl1.cpu.ignore_label` removes that row from the cross-entropy, for the padding of a short batch. `session.accumulate()` / `apply()` remain as the simple route with `nn.optim`.
 
+## Sequence operations
+
+`tape.softmax` and `tape.layerNorm` work over the last axis, and `tape.scan(a, b, h0)` records the recurrence `h[t] = a[t] * h[t-1] + b[t]` as one node. `cl1.nn.layers.LayerNorm` adds the learned scale and shift, and `cl1.nn.layers.attention(&tape, q, k, v)` is scaled dot-product attention for one sequence. All of them lower to programs like every other operation.
+
+`cl1.data.sampler.Sampler` gives batches as a pure function of `(seed, step)`: a run resumes by asking for the step it stopped at.
+
+## Deployment: int8 blob and runtime
+
+```zig
+var range = cl1.quant.Calibrator{};
+range.add(activations);                        // once per calibration batch
+const blob = try cl1.exporter.mlp(gpa, input_params, &.{
+    .{ .w = w1, .b = b1, .relu = true, .out = try hidden_range.affine() },
+    .{ .w = w2, .b = b2, .out = try output_range.affine() },
+});
+const model = try cl1.runtime.Model.parse(blob);   // checks every field
+const codes = try model.run(input_codes, &scratch);  // integers only, no allocation
+```
+
+[src/runtime/infer.zig](src/runtime/infer.zig) imports nothing from the engine and documents the blob format. `tools/zig build runtime` cross-compiles it with a C interface (`cl1_run`, `cl1_scratch_len`) to `zig-out/lib/libcl1rt.a`; the test step builds that target too. It has been compiled for the Cortex-M4 but not run on one. Only stacks of linear layers with optional ReLU can be exported.
+
+## Outside reference
+
+[src/golden.zig](src/golden.zig) compares the engine with outputs computed by NumPy: matrix product, softmax cross-entropy and its gradient, softmax, layer norm and its gradient, convolution, three AdamW steps, a 60-step training trajectory, IDX loading, and (exactly) the quantizer and the int8 product with fixed-point rescale. The reference file is committed; `python3 tools/golden.py` regenerates it and needs only NumPy. PyTorch has not been used as a reference.
+
 ## MNIST
 
 `tools/zig build mnist -- [directory] [--cnn] [--strict | --fma]` is the application of guides 08 and 09: a 784-64-10 network, or with `--cnn` a convolutional one (5x5 convolution to 8 channels, 2x2 max pooling, ReLU, linear classifier). Both use a 55000/5000 split, the best validation checkpoint kept and restored, and the test set read only after that choice. The data is not in the repository. Unpack the four IDX files into `data/mnist/` (ignored by git); the guide lists where to get them and their checksums. The checkpoint (`mnist-best.bin` or `cnn-best.bin`) is written beside them.
@@ -101,18 +127,20 @@ try session.save(&opt, &.{ w_id, b_id }, io, dir, "state.bin");
 | Path | Contents | Status |
 |---|---|---|
 | [src/core/](src/core/) | Signed strided layouts, alias classifier, storage, tensor handles, saved versions | Tested |
-| [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; 2-D convolution and pooling; Clifford product | Tested |
+| [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; softmax, layer norm and scan over the last axis; 2-D convolution and pooling; Clifford product | Tested |
 | [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints; the derivative rules both paths share | Tested |
 | [src/compile/](src/compile/) | Lowers a tape to an immutable program; allocation-free session | Tested against the eager tape |
-| [src/nn/](src/nn/) | Linear layer, MSE, simple SGD and Adam / AdamW | Tested |
+| [src/nn/](src/nn/) | Linear and LayerNorm layers, attention, MSE, simple SGD and Adam / AdamW | Tested |
 | [src/train/](src/train/) | Parameter groups, schedules, clipping, accumulation, checkpoints | Tested byte for byte against guide 07 |
-| [src/data/](src/data/) | Checked IDX (MNIST) reader and batch gather | Tested |
-| [src/quant/](src/quant/) | Round-half-even quantizer, fake-quant, fixed-point requantize, int8 product | Tested against in-repo references only |
+| [src/data/](src/data/) | Checked IDX (MNIST) reader and batch gather; seekable batch sampler | Tested |
+| [src/quant/](src/quant/) | Round-half-even quantizer, fake-quant, per-channel scales, calibrator, fixed-point rescale, int8 product, Q-format fixed point, int8 blob exporter | Tested; quantizer and int8 product equal NumPy exactly |
+| [src/runtime/](src/runtime/) | Integer-only MLP inference from a checked blob, C interface, bare-metal build | Tested on the host, with damaged blobs; cross-compiled, not run on hardware |
+| [src/golden.zig](src/golden.zig) | Engine against NumPy reference outputs | Tested |
 | [src/guides/](src/guides/) | Six guide modules, verbatim apart from 0.17 ports | Tested; kept as references |
 | [src/memory/](src/memory/) | Fixed-workspace planner and independent verifier | Tested; places every program's buffers |
-| [src/research/](src/research/) | Tensor train, latent refinement, state-space scan, optical readout | Reference kernels, outside the tape |
+| [src/research/](src/research/) | Tensor train, latent refinement, checkpointed state-space scan, optical readout | Reference kernels, outside the tape |
 | [bench/](bench/) | Baseline harness | Runs |
-| [examples/](examples/) | XOR regression; three-class classifier with int8 check; MNIST | Run |
+| [examples/](examples/) | XOR regression; three-class classifier with int8 export and runtime; MNIST | Run |
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is built, what is not, and the order of the remaining work. [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) sets the rules for bringing in outside projects.
 

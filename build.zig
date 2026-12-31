@@ -26,6 +26,31 @@ pub fn build(b: *std.Build) void {
         test_step.dependOn(&b.addRunArtifact(guide).step);
     }
 
+    // zig build runtime: the int8 runtime as a static library for a
+    // bare-metal Cortex-M4, with no operating system and no libc. `test`
+    // depends on it, so the freestanding build cannot rot unnoticed.
+    const mcu = b.resolveTargetQuery(.{ .cpu_arch = .thumb, .os_tag = .freestanding, .abi = .eabi, .cpu_model = .{ .explicit = &std.Target.arm.cpu.cortex_m4 } });
+    const runtime = b.addLibrary(.{
+        .name = "cl1rt",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/runtime/c_abi.zig"),
+            .target = mcu,
+            .optimize = .ReleaseSmall,
+            .unwind_tables = .none,
+        }),
+    });
+    runtime.bundle_compiler_rt = true; // 64-bit shifts on a 32-bit core
+    const runtime_step = b.step("runtime", "Cross-compile the int8 runtime for a bare-metal Cortex-M4");
+    runtime_step.dependOn(&b.addInstallArtifact(runtime, .{}).step);
+    test_step.dependOn(&runtime.step);
+    const abi_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("src/runtime/c_abi.zig"),
+        .target = target,
+        .optimize = optimize,
+    }) });
+    test_step.dependOn(&b.addRunArtifact(abi_tests).step);
+
     // zig build example / zig build classify
     for ([_][3][]const u8{
         .{ "example", "train_xor", "Train the XOR MLP example" },

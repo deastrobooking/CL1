@@ -8,6 +8,8 @@
 //!   nn        layers, losses, simple optimizers
 //!   train     parameter groups, schedules, checkpoints
 //!   data      dataset file formats
+//!   quant     quantizers, fixed point, and the int8 model exporter
+//!   runtime   integer-only inference; imports nothing from the engine
 //!   memory    fixed-workspace planning
 //!   research  reference kernels that have not yet earned a registry entry
 pub const layout = @import("core/layout.zig");
@@ -18,6 +20,7 @@ pub const cpu = @import("ops/cpu.zig");
 pub const clifford = @import("ops/clifford.zig");
 pub const gemm = @import("ops/gemm.zig");
 pub const spatial = @import("ops/spatial.zig");
+pub const rows = @import("ops/rows.zig");
 pub const autograd = @import("autograd/tape.zig");
 pub const compile = struct {
     pub const program = @import("compile/program.zig");
@@ -30,8 +33,13 @@ pub const nn = struct {
 pub const train = @import("train/optimizer.zig");
 pub const data = struct {
     pub const idx = @import("data/idx.zig");
+    pub const sampler = @import("data/sampler.zig");
 };
 pub const quant = @import("quant/quant.zig");
+/// Host side of deployment: writes the blob the int8 runtime reads.
+pub const exporter = @import("quant/export.zig");
+/// Integer-only inference. Also built on its own for bare-metal targets.
+pub const runtime = @import("runtime/infer.zig");
 pub const memory = struct {
     pub const plan = @import("memory/plan.zig");
 };
@@ -59,4 +67,5 @@ test {
     std.testing.refAllDecls(compile);
     std.testing.refAllDecls(data);
     std.testing.refAllDecls(research);
+    _ = @import("golden.zig");
 }

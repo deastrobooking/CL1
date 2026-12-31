@@ -16,6 +16,7 @@ const quant = @import("../quant/quant.zig");
 const schema = @import("../ops/schema.zig");
 const gemm = @import("../ops/gemm.zig");
 const spatial = @import("../ops/spatial.zig");
+const rows = @import("../ops/rows.zig");
 
 const A = std.mem.Allocator;
 const Tensor = core.Tensor;
@@ -33,14 +34,21 @@ pub const Op = union(enum) {
     /// Integer class targets, one per batch row.
     softmax_ce: []u32,
     fake_quant: quant.Params,
+    /// Softmax over the last axis.
+    softmax,
+    /// Normalization over the last axis; the attribute is epsilon.
+    layer_norm: f32,
+    /// h[t] = a[t] * h[t-1] + b[t] along the last axis, with a in the first
+    /// operand and b in the second; the attribute is h[-1].
+    scan: f32,
     /// The view expressed over a dense parent: `map.pos(j)` is the parent's
     /// logical index for view element j.
     view: Layout,
 
     pub fn isBinary(op: Op) bool {
         return switch (op) {
-            .binary, .matmul, .geometric, .conv2d => true,
-            .pool2d, .unary, .sum, .view, .softmax_ce, .fake_quant => false,
+            .binary, .matmul, .geometric, .conv2d, .scan => true,
+            .pool2d, .unary, .sum, .view, .softmax_ce, .fake_quant, .softmax, .layer_norm => false,
         };
     }
 };
@@ -65,7 +73,10 @@ pub fn reads(op: Op, dx: bool, dy: bool) Reads {
         .pool2d => |p| .{ .x = p.kind == .max },
         .unary => |u| .{ .out = u != .neg },
         .geometric => .{ .x = true, .y = true },
-        .softmax_ce, .fake_quant => .{ .x = true },
+        .softmax_ce, .fake_quant, .layer_norm => .{ .x = true },
+        .softmax => .{ .out = true },
+        // The carried cotangent is multiplied by a; da also reads the states.
+        .scan => .{ .x = true, .out = dx },
         .sum, .view => .{},
     };
 }
@@ -105,8 +116,30 @@ pub fn eval(cx: Context, op: Op, x: Tensor, y: Tensor, out: []f32) !void {
             defer src.deinit(cx.scratch);
             quant.fakeQuant(src.data, out, p);
         },
+        .softmax => {
+            const src = try cpu.Dense.of(cx.scratch, x);
+            defer src.deinit(cx.scratch);
+            rows.softmax(src.data, lastAxis(x.l), out);
+        },
+        .layer_norm => |eps| {
+            const src = try cpu.Dense.of(cx.scratch, x);
+            defer src.deinit(cx.scratch);
+            rows.layerNorm(src.data, lastAxis(x.l), eps, out);
+        },
+        .scan => |h0| {
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            const b = try cpu.Dense.of(cx.scratch, y);
+            defer b.deinit(cx.scratch);
+            rows.scan(a.data, b.data, lastAxis(x.l), h0, out);
+        },
         .view => unreachable,
     }
+}
+
+/// Row length of the last-axis kernels. Recording rejects rank 0.
+fn lastAxis(l: Layout) usize {
+    return l.d[l.rank - 1];
 }
 
 /// d[map.pos(j)] += sign * g[j]. An operand whose shape is the output's
@@ -214,6 +247,24 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
             const src = try cpu.Dense.of(cx.scratch, x);
             defer src.deinit(cx.scratch);
             quant.fakeQuantPull(src.data, g, d, p);
+        },
+        // The output is fresh and dense, like relu's.
+        .softmax => {
+            const d = dx orelse return;
+            rows.softmaxPull(out.st.data[0..d.len], lastAxis(x.l), g, d);
+        },
+        .layer_norm => |eps| {
+            const d = dx orelse return;
+            const src = try cpu.Dense.of(cx.scratch, x);
+            defer src.deinit(cx.scratch);
+            rows.layerNormPull(src.data, lastAxis(x.l), eps, g, d);
+        },
+        .scan => |h0| {
+            if (dx == null and dy == null) return;
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            const h: []const f32 = if (dx != null) out.st.data[0..g.len] else &.{};
+            rows.scanPull(a.data, h, lastAxis(x.l), h0, g, dx, dy);
         },
         .view => |map| {
             const d = dx orelse return;

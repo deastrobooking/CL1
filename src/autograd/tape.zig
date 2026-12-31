@@ -23,7 +23,7 @@
 //! releases every payload no derivative reads; `backwardTargets` computes
 //! and keeps only the requested gradients, all or nothing.
 //!
-//! Not done yet: loops/scans. See docs/ROADMAP.md.
+//! A first-order scan is one node (`scan`); general loops are not recorded.
 const std = @import("std");
 const core = @import("../core/tensor.zig");
 const cpu = @import("../ops/cpu.zig");
@@ -276,6 +276,32 @@ pub const Tape = struct {
     pub fn fakeQuant(tape: *Tape, a: ValueId, p: quant.Params) !ValueId {
         const x = try tape.value(a);
         return tape.apply(.{ .fake_quant = p }, a, a, x.dims());
+    }
+
+    /// Softmax over the last axis. For a loss on class targets prefer
+    /// `softmaxCrossEntropy`, which never forms the probabilities.
+    pub fn softmax(tape: *Tape, a: ValueId) !ValueId {
+        const x = try tape.value(a);
+        if (x.l.rank == 0) return error.Shape;
+        return tape.apply(.softmax, a, a, x.dims());
+    }
+
+    /// (x - mean) / sqrt(variance + eps) over the last axis. Multiply by a
+    /// scale and add a shift for the usual affine layer (`nn.layers.LayerNorm`).
+    pub fn layerNorm(tape: *Tape, a: ValueId, eps: f32) !ValueId {
+        const x = try tape.value(a);
+        if (x.l.rank == 0 or !(eps >= 0)) return error.Shape;
+        return tape.apply(.{ .layer_norm = eps }, a, a, x.dims());
+    }
+
+    /// The recurrence h[t] = a[t] * h[t-1] + b[t] along the last axis, with
+    /// h[-1] = h0: a state-space scan as one node. Both operands must have
+    /// the same shape.
+    pub fn scan(tape: *Tape, a: ValueId, b: ValueId, h0: f32) !ValueId {
+        const x = try tape.value(a);
+        const y = try tape.value(b);
+        if (x.l.rank == 0 or !x.l.sameShape(y.l)) return error.Shape;
+        return tape.apply(.{ .scan = h0 }, a, b, x.dims());
     }
 
     /// Cl(3,0) geometric product over a protected trailing axis of 8.
@@ -992,4 +1018,47 @@ test "sealing changes no gradient, and unwinds on every allocation failure" {
         }
     }.f;
     try T.checkAllAllocationFailures(alloc, run, .{});
+}
+
+fn rowsGraph(tape: *Tape, v: []const ValueId) !ValueId {
+    // v = { x[2,3], gain[3], w[3,2] }: strided input, then both row maps.
+    const n = try tape.mul(try tape.layerNorm(try tape.reverse(v[0], 1), 1e-5), v[1]);
+    const p = try tape.softmax(try tape.permute2(try tape.matmul(n, v[2]), 0, 1));
+    return tape.sum(try tape.mul(p, try tape.tanh(try tape.slice(v[2], 0, 2, 2, -1))));
+}
+
+test "finite differences: layer norm and softmax over strided inputs" {
+    var x = try Tensor.from(alloc, &.{ 2, 3 }, &.{ 0.5, -1, 0.25, 0.75, -0.5, 1.5 });
+    defer x.deinit();
+    var gain = try Tensor.from(alloc, &.{3}, &.{ 1.5, -0.5, 0.75 });
+    defer gain.deinit();
+    var w = try Tensor.from(alloc, &.{ 3, 2 }, &.{ 0.25, -0.5, 0.75, 0.125, -0.25, 0.5 });
+    defer w.deinit();
+    try checkGradients(rowsGraph, &.{ x, gain, w }, 1.0 / 256.0, 2e-3);
+    var tape = Tape.init(alloc);
+    defer tape.deinit();
+    const s = try tape.sum(try tape.leaf(x, true));
+    try T.expectError(error.Shape, tape.softmax(s));
+    try T.expectError(error.Shape, tape.layerNorm(s, 1e-5));
+}
+
+fn scanGraph(tape: *Tape, v: []const ValueId) !ValueId {
+    // v = { a[2,4], b[2,4], w[2,4] }; the second scan has one value in both slots.
+    const h = try tape.scan(try tape.reverse(v[0], 1), v[1], 0.5);
+    const hh = try tape.scan(h, h, 0);
+    return tape.sum(try tape.mul(try tape.add(h, hh), v[2]));
+}
+
+test "finite differences: scan as a tape node" {
+    var a = try Tensor.from(alloc, &.{ 2, 4 }, &.{ 0.5, -0.25, 0.75, 0.9, -0.6, 0.3, 0.8, -0.4 });
+    defer a.deinit();
+    var b = try Tensor.from(alloc, &.{ 2, 4 }, &.{ 1, -0.5, 0.25, 0.75, -1, 0.5, 0.125, -0.25 });
+    defer b.deinit();
+    var w = try Tensor.from(alloc, &.{ 2, 4 }, &.{ 0.25, 0.5, -0.75, 1, -0.5, 0.75, 0.25, -1 });
+    defer w.deinit();
+    try checkGradients(scanGraph, &.{ a, b, w }, 1.0 / 256.0, 2e-3);
+    var tape = Tape.init(alloc);
+    defer tape.deinit();
+    const va = try tape.leaf(a, true);
+    try T.expectError(error.Shape, tape.scan(va, try tape.reshape(va, &.{ 4, 2 }), 0));
 }

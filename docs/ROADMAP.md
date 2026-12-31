@@ -37,10 +37,15 @@ The same day, `zig build mnist -- --cnn` (`fma_allowed`), about 80 s including t
 |---|---|---|
 | Operator schema, stable 32-bit ids, numeric policy | `src/ops/schema.zig` | Policy is honoured by `Tape.policy` (`strict` or `fma_allowed`) |
 | Ops: add, sub, mul, neg, relu, tanh, matmul, sum, mean, conv2d, max and average pooling | `src/ops/cpu.zig`, `spatial.zig`, tape | Elementwise ops take any strided layout |
+| Softmax, layer norm and first-order scan over the last axis | `src/ops/rows.zig`, tape, programs | Layer norm recomputes its moments in backward, so only the input is saved. The scan node keeps every state; the checkpointed variant in `src/research/ssm.zig` is still outside the tape |
+| LayerNorm layer, scaled dot-product attention | `src/nn/layers.zig` | Attention is a composite (matmul, softmax, matmul) for one sequence: the weight matrix is recorded, and there is no batch axis because matmul is two-dimensional |
+| Seekable batch sampler | `src/data/sampler.zig` | Batches are a pure function of (seed, step); the MNIST application still uses its own shuffle, to keep guide 08's numbers |
 | Fused softmax cross-entropy | `src/ops/cpu.zig`, tape | Stable log-sum-exp; no probability tensor recorded |
 | Clifford geometric product | `src/ops/clifford.zig`, tape | The structured-op gate: all 64 blade products against a scalar oracle |
 | Linear, MSE, SGD, Adam, AdamW | `src/nn/` | |
-| Quantization core | `src/quant/quant.zig` | One round-half-even function for both paths; fake-quant tape node with masked straight-through gradient; fixed-point multiplier; int8 product with transposed weights |
+| Quantization core | `src/quant/quant.zig` | One round-half-even function for both paths; fake-quant tape node with masked straight-through gradient; fixed-point multiplier; int8 product with transposed weights; per-channel scales; calibrator; Q-format fixed point with 64-bit accumulation |
+| Int8 deployment | `src/quant/export.zig`, `src/runtime/` | Post-training quantization of linear + ReLU stacks into a checksummed blob; integer-only runtime with a C interface, cross-compiled for a bare-metal Cortex-M4 on every test run |
+| Reference check against NumPy | `tools/golden.py`, `src/golden.zig` | See verification status |
 | Reference kernels | `src/research/` | Tensor train, latent refinement, optical readout, state-space scan with checkpointed backward (standalone, not tape ops) |
 
 ## Baseline
@@ -83,11 +88,14 @@ The "hard function" kernel notes ([features/research1.md](features/research1.md)
 - **Requantize.** The notes compute `1 << (shift - 1)`, which underflows at `shift = 0`. `quant.Multiplier` normalizes the multiplier so the shift is at least 31.
 - **Int8 product.** The notes' `gemmI8` reads a strided column while its caller passes transposed weights. `quant.gemmI8` takes the transposed layout only.
 - **Straight-through gradient.** The notes pass the gradient everywhere. The tape node zeroes it where the input was clamped, the behaviour the notes name as their PyTorch reference.
-- **LayerNorm backward** in the notes contains a placeholder loop. LayerNorm is not implemented yet.
+- **LayerNorm backward** in the notes contains a placeholder loop. `rows.layerNormPull` is the input gradient only; scale and shift are ordinary `mul` and `add` nodes, so their gradients come from the existing rules.
+- **Attention.** The notes use an online softmax that never stores the weight matrix. The engine composes existing nodes, which stores it.
+- **Q-format.** The notes accumulate in 32 bits, which overflows after three full-scale Q products. `quant.Q(frac).gemm` accumulates in 64.
+- **Tape reset.** The notes keep parameters on the tape behind a watermark. Here parameters are tensors outside the tape and `Tape.reset` starts a new recording, or a lowered `Session` replaces the tape altogether.
 
 - **Convolution.** The notes go through im2col and a matrix product. The engine convolves directly, as guide 09 does, which avoids the expanded patch matrix.
 
-Not built from the notes: LayerNorm, attention, Q-format fixed point, per-channel scales, the calibration loop over a dataset.
+Not built from the notes: ONNX export; per-channel scales in the exported blob (the function exists, the blob uses one scale per weight matrix); quantization-aware training of a whole model (the fake-quant node exists, nothing inserts it automatically).
 
 ## Verification status
 
@@ -96,16 +104,16 @@ The plan in the research notes names four cross-checks. Where this repository st
 | Gate | State |
 |---|---|
 | Operator gradients against finite differences | Done for every tape op |
-| Kernel parity against an outside reference (PyTorch, tinygrad) | **Not done.** Every reference so far is in-repo: f64 loops, the scalar oracle, Accelerate for matmul |
-| Data rendering / preprocessing parity | Not done against an outside loader. The IDX reader is checked against synthetic files |
-| Training trajectory against a reference run | Not done |
-| Bit-exact quantizer against a Python reference | **Not done.** The quantizer is self-consistent and matches the documented conventions, but has not been compared byte-for-byte with one |
+| Kernel parity against an outside reference | Done against **NumPy** for matmul, softmax cross-entropy and its gradient, softmax, layer norm and its gradient, convolution and AdamW (`src/golden.zig`). Pooling, the Clifford product, scan and attention have in-repo references only. **Not done against PyTorch or tinygrad**; neither is installed here |
+| Data rendering / preprocessing parity | Done for IDX files written by NumPy. One difference found and kept: the loader multiplies by 1/255 where a typical reference divides by 255, a difference of at most one unit in the last place |
+| Training trajectory against a reference run | Done against NumPy: 60 SGD steps of a 4-8-3 network agree loss by loss to a relative 1e-4. No comparison on a real dataset or against a framework's optimizer |
+| Bit-exact quantizer against a Python reference | Done against NumPy: quantize, fake-quant, the int8 product and the fixed-point rescale are equal value for value, ties included. `torch.fake_quantize_per_tensor_affine` itself has not been run |
 
-Until the second and fifth gates exist, "matches PyTorch" is a design intent, not a measured fact.
+"Matches NumPy" is measured. "Matches PyTorch" is still a design intent.
 
 ## Host / target split
 
-The architecture notes propose a host trainer plus a freestanding runtime with a C ABI. Only the host side exists. Not built: the weight blob format, the `runtime/` root, cross-compilation, ONNX export. Whether to write that runtime or export ONNX to an existing MCU compiler (see [THIRD_PARTY.md](THIRD_PARTY.md)) is an open decision that depends on the target MCU.
+The architecture notes propose a host trainer plus a freestanding runtime with a C ABI. Both sides now exist for one model family: stacks of linear layers with optional ReLU. `quant/export.zig` writes the blob, `runtime/infer.zig` checks and runs it with integer arithmetic only, and `zig build runtime` produces a static library for a bare-metal Cortex-M4. The library has been compiled, not executed on a microcontroller or an emulator, and its inner loop is plain scalar code with a 64-bit accumulator. Not built: convolution in the runtime, ONNX export. Exporting ONNX to an existing MCU compiler (see [THIRD_PARTY.md](THIRD_PARTY.md)) remains the alternative for larger models; no ONNX tooling is installed here to check such a file.
 
 ## Still open from the audit review
 
@@ -113,8 +121,9 @@ Control flow in the tape (4.1), multithreaded determinism (4.3), audio publicati
 
 ## Suggested order
 
-1. Tune the team threshold by measurement on an idle machine.
-2. Weight blob format with a fuzzed reader, then the freestanding int8 runtime for one MLP.
-3. LayerNorm and attention. For convolutions: faster kernels, measured, and a second convolution block.
-4. Scan as a tape op (kernel and checkpointing already exist in `src/research/ssm.zig`).
-5. **Outside-reference parity harness**: a script that writes golden inputs and outputs from PyTorch or tinygrad, and tests that load them. Deferred; until it exists, nothing is checked against an outside framework.
+1. Run the runtime library on an emulated or real Cortex-M and compare its output bytes with the host's.
+2. A batch axis for matmul, then batched attention and a small transformer block.
+3. Reference outputs from PyTorch for the gates NumPy covers now, and for pooling.
+4. Convolution in the int8 runtime; per-channel scales in the blob.
+5. Tune the team threshold by measurement on an idle machine; faster convolution kernels, measured.
+6. The checkpointed scan as the backward of the scan node, for long sequences.

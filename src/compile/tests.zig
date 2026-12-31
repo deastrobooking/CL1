@@ -615,3 +615,20 @@ test "gradients through convolution, bias and pooling match finite differences" 
         }
     }
 }
+
+fn sequence(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[3,4], gain[4], w[4,4], a[3,4] }: the row maps and the scan.
+    const n = try t.mul(try t.layerNorm(try t.reverse(v[0], 1), 1e-5), v[1]);
+    const p = try t.softmax(try t.permute2(try t.matmul(n, v[2]), 0, 1));
+    const h = try t.scan(try t.permute2(p, 0, 1), try t.tanh(v[3]), 0.25);
+    return t.sum(try t.mul(try t.scan(h, h, 0), v[0]));
+}
+const sequence_shapes: []const []const usize = &.{ &.{ 3, 4 }, &.{4}, &.{ 4, 4 }, &.{ 3, 4 } };
+
+test "layer norm, softmax and scan programs equal the eager tape" {
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        try parity(sequence, sequence_shapes, &.{ 0, 1, 2, 3 }, policy, 0);
+        try parity(sequence, sequence_shapes, &.{3}, policy, 0);
+        try parity(sequence, sequence_shapes, &.{1}, policy, 0);
+    }
+}

@@ -2,7 +2,8 @@
 //! Run: zig build classify
 //!
 //! Exercises lowering to a prepared program, fused softmax cross-entropy,
-//! AdamW, the packed FMA matmul, and the shared quantizer.
+//! AdamW, the packed FMA matmul, the shared quantizer, and the deployment
+//! path: calibrate, export an int8 blob, run it with the integer runtime.
 const std = @import("std");
 const cl1 = @import("cl1");
 
@@ -49,6 +50,51 @@ fn quantizeInPlace(t: Tensor) !quant.Params {
     const dst = try t.writable();
     quant.fakeQuant(dst, dst, p);
     return p;
+}
+
+/// One float layer by plain loops, for calibration.
+fn dense(l: Linear, relu: bool, x: []const f32, y: []f32) void {
+    for (y, 0..) |*o, j| {
+        var acc = l.b.st.data[j];
+        for (x, 0..) |v, i| acc += v * l.w.st.data[i * y.len + j];
+        o.* = if (relu) @max(acc, 0) else acc;
+    }
+}
+
+/// Calibrates on the data, exports the network as an int8 blob, and returns
+/// the accuracy of the integer-only runtime on that blob.
+fn deployed(gpa: std.mem.Allocator, l1: Linear, l2: Linear, x: Tensor, y: []const u32, blob_len: *usize) !f32 {
+    var cin = quant.Calibrator{};
+    var chid = quant.Calibrator{};
+    var cout = quant.Calibrator{};
+    var hid: [16]f32 = undefined;
+    var out: [classes]f32 = undefined;
+    for (0..n) |i| {
+        const row = x.st.data[i * 2 ..][0..2];
+        dense(l1, true, row, &hid);
+        dense(l2, false, &hid, &out);
+        cin.add(row);
+        chid.add(&hid);
+        cout.add(&out);
+    }
+    const blob = try cl1.exporter.mlp(gpa, try cin.affine(), &.{
+        .{ .w = l1.w.st.data, .b = l1.b.st.data, .relu = true, .out = try chid.affine() },
+        .{ .w = l2.w.st.data, .b = l2.b.st.data, .out = try cout.affine() },
+    });
+    defer gpa.free(blob);
+    blob_len.* = blob.len;
+
+    // From here on: integers only, no allocation.
+    const model = try cl1.runtime.Model.parse(blob);
+    var scratch: [32]i8 = undefined;
+    var hits: usize = 0;
+    for (y, 0..) |want, i| {
+        var q: [2]i8 = undefined;
+        cl1.exporter.encode(model, x.st.data[i * 2 ..][0..2], &q);
+        const codes = try model.run(&q, &scratch);
+        hits += @intFromBool(std.mem.indexOfMax(i8, codes) == want);
+    }
+    return @as(f32, @floatFromInt(hits)) / @as(f32, @floatFromInt(y.len));
 }
 
 pub fn main(init: std.process.Init) !void {
@@ -107,10 +153,13 @@ pub fn main(init: std.process.Init) !void {
     std.debug.print("program: {d} instructions, {d} fused, {d} bytes planned\n", .{ program.code.len, program.fused, program.peak_bytes });
 
     const float_acc = try accuracy(gpa, l1, l2, x, &y);
+    var blob_len: usize = 0;
+    const runtime_acc = try deployed(gpa, l1, l2, x, &y, &blob_len);
     const p1 = try quantizeInPlace(l1.w);
     const p2 = try quantizeInPlace(l2.w);
     const int8_acc = try accuracy(gpa, l1, l2, x, &y);
     std.debug.print("\naccuracy, f32 weights          {d:.3}\n", .{float_acc});
     std.debug.print("accuracy, int8 weights (PTQ)   {d:.3}   scales {d:.5} {d:.5}\n", .{ int8_acc, p1.scale, p2.scale });
-    if (float_acc < 0.9 or int8_acc < float_acc - 0.02) return error.QualityGate;
+    std.debug.print("accuracy, int8 runtime on blob {d:.3}   {d} bytes, integer arithmetic only\n", .{ runtime_acc, blob_len });
+    if (float_acc < 0.9 or int8_acc < float_acc - 0.02 or runtime_acc < float_acc - 0.02) return error.QualityGate;
 }

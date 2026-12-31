@@ -18,11 +18,14 @@ pub const OpId = enum(u32) {
     matmul = 32,
     sum = 48,
     softmax_cross_entropy = 49,
+    softmax = 50,
+    layer_norm = 51,
     fake_quant = 56,
     geometric = 64,
     conv2d = 80,
     max_pool2d = 81,
     avg_pool2d = 82,
+    scan = 96,
 };
 pub const extension_base: u32 = 0x8000_0000;
 
@@ -43,6 +46,10 @@ pub const Family = enum {
     spatial_product,
     /// Window reduction over an NHWC image.
     spatial_pool,
+    /// Maps each row of the last axis to a row of the same length.
+    row_map,
+    /// First-order linear recurrence along the last axis.
+    recurrence,
 };
 
 pub const Effects = enum { pure };
@@ -100,6 +107,9 @@ pub const registry = [_]Spec{
     .{ .id = .conv2d, .name = "conv2d", .family = .spatial_product, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
     .{ .id = .max_pool2d, .name = "max_pool2d", .family = .spatial_pool, .arity = 1, .saves = .{ .in0 = true } },
     .{ .id = .avg_pool2d, .name = "avg_pool2d", .family = .spatial_pool, .arity = 1, .saves = .{} },
+    .{ .id = .softmax, .name = "softmax", .family = .row_map, .arity = 1, .saves = .{ .out = true } },
+    .{ .id = .layer_norm, .name = "layer_norm", .family = .row_map, .arity = 1, .saves = .{ .in0 = true } },
+    .{ .id = .scan, .name = "scan", .family = .recurrence, .arity = 2, .saves = .{ .in0 = true, .out = true } },
 };
 
 comptime {

@@ -141,9 +141,9 @@ fn header(c: Config, n: usize, out: []u8) void {
     w.word(n);
     w.word(c.groups.len);
     w.word(c.schema);
-    w.word(@intFromEnum(c.algorithm));
+    w.word(@backingInt(c.algorithm));
     const s = c.schedule;
-    w.word(@intFromEnum(s.curve));
+    w.word(@backingInt(s.curve));
     w.number(s.peak);
     w.number(s.floor);
     w.word(s.warm);

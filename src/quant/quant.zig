@@ -5,6 +5,7 @@
 //! one step on roughly half of all ties, so `roundHalfEven` is the only
 //! float-to-integer rounding in this file.
 const std = @import("std");
+const infer = @import("../runtime/infer.zig");
 
 /// IEEE 754 round-half-to-even, the convention of PyTorch and NumPy.
 /// Zig's `@round` rounds halves away from zero and must not be used here.
@@ -61,6 +62,56 @@ pub fn fakeQuantPull(x: []const f32, g: []const f32, dx: []f32, p: Params) void 
     }
 }
 
+/// One symmetric scale per row of a [rows, k] matrix: per output channel
+/// when weights are stored transposed, as `gemmI8` and the runtime expect.
+pub fn perChannel(w: []const f32, k: usize, out: []Params) void {
+    std.debug.assert(w.len == out.len * k);
+    for (out, 0..) |*p, r| {
+        var amax: f32 = 0;
+        for (w[r * k ..][0..k]) |v| amax = @max(amax, @abs(v));
+        p.* = Params.symmetric(-amax, amax);
+    }
+}
+
+/// Range of one tensor over a calibration set: feed it every batch, then
+/// take the parameters. Non-finite values are counted and left out.
+pub const Calibrator = struct {
+    lo: f32 = std.math.inf(f32),
+    hi: f32 = -std.math.inf(f32),
+    seen: u64 = 0,
+    rejected: u64 = 0,
+
+    pub fn add(c: *Calibrator, x: []const f32) void {
+        for (x) |v| {
+            if (!std.math.isFinite(v)) {
+                c.rejected += 1;
+                continue;
+            }
+            c.lo = @min(c.lo, v);
+            c.hi = @max(c.hi, v);
+            c.seen += 1;
+        }
+    }
+
+    /// Zero point 0: for weights and for activations centred on zero.
+    pub fn symmetric(c: Calibrator) error{Empty}!Params {
+        if (c.seen == 0) return error.Empty;
+        return Params.symmetric(c.lo, c.hi);
+    }
+
+    /// Uses all 256 codes for [lo, hi], widened to hold 0 so that zero is
+    /// exactly representable. After a ReLU this puts the zero point at -128.
+    pub fn affine(c: Calibrator) error{Empty}!Params {
+        if (c.seen == 0) return error.Empty;
+        const lo = @min(c.lo, 0);
+        const hi = @max(c.hi, 0);
+        if (hi == lo) return .{ .scale = 1 };
+        const scale = (hi - lo) / 255;
+        const zero = std.math.clamp(roundHalfEven(-128 - lo / scale), -128, 127);
+        return .{ .scale = scale, .zero_point = @intFromFloat(zero) };
+    }
+};
+
 /// Running min/max for calibration. Start from +inf / -inf.
 pub fn observe(x: []const f32, lo: *f32, hi: *f32) void {
     for (x) |v| {
@@ -90,9 +141,7 @@ pub const Multiplier = struct {
 
     /// round-half-up(acc * mult / 2^shift), saturated to i8. Integer only.
     pub fn apply(q: Multiplier, acc: i32) i8 {
-        const prod: i64 = @as(i64, acc) * q.mult;
-        const rounded = (prod + (@as(i64, 1) << (q.shift - 1))) >> q.shift;
-        return @intCast(std.math.clamp(rounded, -128, 127));
+        return @intCast(std.math.clamp(infer.rescale(acc, q.mult, q.shift), -128, 127));
     }
 };
 
@@ -108,7 +157,114 @@ pub fn gemmI8(m: usize, k: usize, n: usize, a: []const i8, bt: []const i8, c: []
     };
 }
 
+/// Fixed point with `frac` fractional bits in an i16: value = x / 2^frac.
+/// For targets without a floating-point unit. Rounding is half up, the
+/// integer convention of `Multiplier`; saturation replaces wraparound.
+pub fn Q(comptime frac: u4) type {
+    return struct {
+        pub const one: i32 = 1 << frac;
+
+        pub fn from(x: f32) i16 {
+            const v = roundHalfEven(x * one);
+            if (std.math.isNan(v)) return 0;
+            return @intFromFloat(std.math.clamp(v, -32768, 32767));
+        }
+        pub fn to(x: i16) f32 {
+            return @as(f32, @floatFromInt(x)) / one;
+        }
+        fn narrow(wide: i64) i16 {
+            const half: i64 = if (frac == 0) 0 else @as(i64, 1) << (frac - 1);
+            return @intCast(std.math.clamp((wide + half) >> frac, -32768, 32767));
+        }
+        pub fn mul(a: i16, b: i16) i16 {
+            return narrow(@as(i64, a) * b);
+        }
+        /// c[m,n] = a[m,k] . bt[n,k]^T. The whole row is accumulated at
+        /// double precision and shifted once: one rounding, not k of them.
+        /// 64-bit accumulation, because three full-scale products already
+        /// overflow 32 bits.
+        pub fn gemm(m: usize, k: usize, n: usize, a: []const i16, bt: []const i16, c: []i16) void {
+            std.debug.assert(a.len == m * k and bt.len == n * k and c.len == m * n);
+            for (0..m) |i| for (0..n) |j| {
+                var acc: i64 = 0;
+                for (a[i * k ..][0..k], bt[j * k ..][0..k]) |x, y| acc += @as(i32, x) * y;
+                c[i * n + j] = narrow(acc);
+            };
+        }
+    };
+}
+
 const T = std.testing;
+
+test "Q-format: one rounding per product row, saturation at the ends" {
+    const Q12 = Q(12);
+    try T.expectEqual(@as(i16, 4096), Q12.from(1));
+    try T.expectEqual(@as(i16, 32767), Q12.from(100));
+    try T.expectEqual(@as(i16, -32768), Q12.from(-100));
+    try T.expectEqual(@as(i16, 0), Q12.from(std.math.nan(f32)));
+    try T.expectEqual(@as(f32, 0.75), Q12.to(Q12.mul(Q12.from(1.5), Q12.from(0.5))));
+    try T.expectEqual(@as(i16, 32767), Q12.mul(Q12.from(7), Q12.from(7)));
+    try T.expectEqual(@as(i16, 1), Q12.mul(1, 2048)); // exactly half a step rounds up
+    try T.expectEqual(@as(i16, 0), Q12.mul(-1, 2048)); // and so does minus a half
+
+    var prng = std.Random.DefaultPrng.init(5);
+    const rng = prng.random();
+    const m = 4;
+    const k = 24;
+    const n = 3;
+    var af: [m * k]f32 = undefined;
+    var bf: [n * k]f32 = undefined;
+    var a: [m * k]i16 = undefined;
+    var b: [n * k]i16 = undefined;
+    for (&af, &a) |*v, *q| {
+        v.* = rng.float(f32) * 2 - 1;
+        q.* = Q12.from(v.*);
+    }
+    for (&bf, &b) |*v, *q| {
+        v.* = rng.float(f32) - 0.5;
+        q.* = Q12.from(v.*);
+    }
+    var c: [m * n]i16 = undefined;
+    Q12.gemm(m, k, n, &a, &b, &c);
+    for (0..m) |i| for (0..n) |j| {
+        var real: f64 = 0;
+        var exact: i64 = 0;
+        for (0..k) |h| {
+            real += @as(f64, af[i * k + h]) * bf[j * k + h];
+            exact += @as(i64, a[i * k + h]) * b[j * k + h];
+        }
+        try T.expectEqual(@as(i64, c[i * n + j]), (exact + 2048) >> 12);
+        // Each operand is within half a step; k products of magnitude below 1.
+        try T.expectApproxEqAbs(real, @as(f64, Q12.to(c[i * n + j])), @as(f64, k) / 4096.0);
+    };
+    // Three full-scale products do not wrap.
+    var big: [1]i16 = undefined;
+    Q(0).gemm(1, 3, 1, &.{ 32767, 32767, 32767 }, &.{ 32767, 32767, 32767 }, &big);
+    try T.expectEqual(@as(i16, 32767), big[0]);
+}
+
+test "per-channel scales and the calibrator" {
+    var p: [2]Params = undefined;
+    perChannel(&.{ 0.5, -1.27, 0.1, 0, 0.0127, -0.01 }, 3, &p);
+    try T.expectApproxEqAbs(@as(f32, 0.01), p[0].scale, 1e-7);
+    try T.expectApproxEqAbs(@as(f32, 0.0001), p[1].scale, 1e-9);
+    try T.expectEqual(@as(i32, 127), quantize(0.0127, p[1])); // the small row keeps its resolution
+
+    var c = Calibrator{};
+    try T.expectError(error.Empty, c.affine());
+    c.add(&.{ 0.5, 2.55, std.math.nan(f32) });
+    c.add(&.{1.0});
+    try T.expectEqual(@as(u64, 1), c.rejected);
+    const relu = try c.affine(); // range widened to [0, 2.55]
+    try T.expectApproxEqAbs(@as(f32, 0.01), relu.scale, 1e-7);
+    try T.expectEqual(@as(i32, -128), relu.zero_point);
+    try T.expectEqual(@as(f32, 0), dequantize(quantize(0, relu), relu));
+    try T.expectEqual(@as(i32, 127), quantize(2.55, relu));
+    c.add(&.{-2.55});
+    const both = try c.affine();
+    try T.expect(@abs(both.zero_point) <= 1);
+    try T.expectEqual(@as(i32, 0), (try c.symmetric()).zero_point);
+}
 
 test "round half to even on ties, ordinary rounding elsewhere" {
     const cases = [_][2]f32{ .{ 0.5, 0 }, .{ 1.5, 2 }, .{ 2.5, 2 }, .{ 3.5, 4 }, .{ -0.5, 0 }, .{ -1.5, -2 }, .{ -2.5, -2 }, .{ 2.4999, 2 }, .{ 2.5001, 3 }, .{ -7.3, -7 }, .{ 0, 0 } };
