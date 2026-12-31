@@ -13,6 +13,7 @@ const cpu = @import("../ops/cpu.zig");
 const gemm = @import("../ops/gemm.zig");
 const optim = @import("../nn/optim.zig");
 const autograd = @import("../autograd/tape.zig");
+const training = @import("../train/optimizer.zig");
 const rules = @import("../autograd/rules.zig");
 const program = @import("program.zig");
 
@@ -43,6 +44,8 @@ pub const Result = struct {
     epoch: u64,
     /// NaN for a forward-only program.
     loss: f32,
+    /// False after `forward`, which computes no gradients.
+    graded: bool,
 
     /// Dense gradient of a target, valid until the next run.
     pub fn grad(r: Result, id: ValueId) (Error || error{InvalidId})![]const f32 {
@@ -50,6 +53,7 @@ pub const Result = struct {
         if (s.epoch != r.epoch) return error.Expired;
         const k = try s.p.index(id);
         if (!s.p.values[k].target) return error.BadTarget;
+        if (!r.graded) return error.NotReadable;
         return s.gradOf(k).?;
     }
 
@@ -80,6 +84,8 @@ pub const Session = struct {
     sums: [][]f32,
     /// Passes accumulated since the last `apply` or `zeroGrad`.
     accumulated: usize = 0,
+    /// One slice per optimizer group, filled for each call that needs them.
+    slots: [][]f32,
     epoch: u64 = 0,
     /// Set after `bind` to run large matmuls on workers. Results do not change.
     team: ?*gemm.Team = null,
@@ -162,7 +168,8 @@ pub const Session = struct {
             sum.* = try a.alloc(f32, p.values[k].count);
             @memset(sum.*, 0);
         }
-        return .{ .arena = arena, .p = p, .work = work, .stores = stores, .pins = pins, .ops = ops, .caches = caches, .sums = sums };
+        const slots = try a.alloc([]f32, p.targets.len);
+        return .{ .arena = arena, .p = p, .work = work, .stores = stores, .pins = pins, .ops = ops, .caches = caches, .sums = sums, .slots = slots };
     }
 
     /// Releases the bound tensors: parameters are uniquely owned again.
@@ -213,21 +220,33 @@ pub const Session = struct {
 
     /// Forward, then backward if the program has targets.
     pub fn run(s: *Session) !Result {
+        return s.pass(true);
+    }
+
+    /// The forward instructions only: the loss and outputs, no gradients.
+    /// For validation and inference on a program built for training.
+    pub fn forward(s: *Session) !Result {
+        return s.pass(false);
+    }
+
+    fn pass(s: *Session, backward: bool) !Result {
         for (s.pins) |pin| if (pin) |x| try x.verify();
         s.epoch = try std.math.add(u64, s.epoch, 1);
         const scratch = std.mem.sliceAsBytes(s.work[s.p.scratch_at..]);
         var fba = std.heap.FixedBufferAllocator.init(scratch);
-        for (s.p.code, 1..) |instr, step| {
+        const end = if (backward) s.p.code.len else s.p.forward;
+        for (s.p.code[0..end], 1..) |instr, at| {
             fba.reset();
             try s.execute(fba.allocator(), instr);
-            if (s.poison_dead) s.poison(step);
+            if (s.poison_dead) s.poison(at);
         }
         var loss = std.math.nan(f32);
         if (s.p.loss) |l| {
             loss = s.stores[s.p.values[l].root].data[@intCast(s.p.values[l].l.origin)];
             if (!std.math.isFinite(loss)) return error.NonFinite;
         }
-        return .{ .session = s, .epoch = s.epoch, .loss = loss };
+        const graded = backward and s.p.forward != s.p.code.len;
+        return .{ .session = s, .epoch = s.epoch, .loss = loss, .graded = graded };
     }
 
     /// One optimization step from a single pass. Nothing is written unless
@@ -274,6 +293,46 @@ pub const Session = struct {
         try s.check(update);
         try s.commit(update, .summed);
         s.zeroGrad();
+    }
+
+    /// The bound parameters named by `ids`, one per optimizer group.
+    fn parameters(s: *Session, ids: []const ValueId) ![][]f32 {
+        if (ids.len > s.slots.len) return error.Shape;
+        for (ids, 0..) |id, j| {
+            const k = try s.p.index(id);
+            if (!s.p.values[k].target) return error.BadTarget;
+            for (ids[0..j]) |prev| if (std.meta.eql(prev, id)) return error.Duplicate;
+            const pin = &s.pins[k].?;
+            if (pin.t.st.version != pin.version) return error.Modified;
+            s.slots[j] = s.stores[k].data;
+        }
+        return s.slots[0..ids.len];
+    }
+
+    /// Marks every listed parameter as written, so packed copies are redone.
+    fn touch(s: *Session, ids: []const ValueId) !void {
+        for (ids) |id| try s.bump(s.pins[try s.p.index(id)].?.t.st);
+    }
+
+    /// One optimizer update of the parameters `ids`, in group order, from
+    /// whatever `opt.add` has accumulated. All or nothing.
+    pub fn step(s: *Session, opt: *training.Optimizer, ids: []const ValueId) !training.Report {
+        const params = try s.parameters(ids);
+        try s.touch(ids);
+        return opt.step(params);
+    }
+
+    /// Checkpoints the optimizer together with the parameters it trains.
+    pub fn save(s: *Session, opt: *training.Optimizer, ids: []const ValueId, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+        try opt.save(io, dir, path, try s.parameters(ids));
+    }
+
+    /// Restores a checkpoint into the optimizer and the bound parameters.
+    /// A file that is rejected changes neither.
+    pub fn load(s: *Session, opt: *training.Optimizer, ids: []const ValueId, io: std.Io, dir: std.Io.Dir, path: []const u8) !void {
+        const params = try s.parameters(ids);
+        try s.touch(ids);
+        try opt.load(io, dir, path, params);
     }
 
     fn finiteGrads(s: *const Session) Error!void {
@@ -328,12 +387,12 @@ pub const Session = struct {
         try gemm.mulPacked(s.team, .{ .m = sh.m, .k = sh.k, .n = sh.n }, a.data, cache.packed_form.?, revision, row, relu, s.stores[out].data);
     }
 
-    fn poison(s: *Session, step: usize) void {
+    fn poison(s: *Session, at: usize) void {
         for (s.p.lifetimes) |l| {
-            if (l.end != step) continue;
+            if (l.end != at) continue;
             const v = s.p.values[l.value];
-            const at = if (l.grad) v.grad_at.? else v.primal_at.?;
-            @memset(s.work[at..][0..v.count], std.math.nan(f32));
+            const base = if (l.grad) v.grad_at.? else v.primal_at.?;
+            @memset(s.work[base..][0..v.count], std.math.nan(f32));
         }
     }
 

@@ -4,7 +4,7 @@ What is built, what is only a reference, and what comes next. "Built" means impl
 
 ## Two layers of code
 
-- **Guide modules** in `src/guides/`: the complete source from guides 02–06, kept verbatim apart from Zig 0.17 ports. Each is a standalone file with its own tensor types. They are the specification in executable form, and `zig build test` runs all of them (55 tests).
+- **Guide modules** in `src/guides/`: the complete source from guides 02–07, kept verbatim apart from Zig 0.17 ports. Each is a standalone file with its own tensor types. They are the specification in executable form, and `zig build test` runs all of them.
 - **Unified engine** in the rest of `src/`: one set of core types shared by every layer. It reaches the guides' designs incrementally.
 
 The structured operations (Clifford, tensor train, scan) reuse the same layout, lifetime, gradient and workspace contracts as dense ones. They add a signature family, not a second runtime.
@@ -19,8 +19,14 @@ The structured operations (Clifford, tensor train, scan) reuse the same layout, 
 | 04 Plans | Graph → fused, scheduled, bound, allocation-free plan | `src/compile/`: dead-code elimination, matmul + bias (+ relu) and mul + add fusion under both policies, bound session | — |
 | 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`: packed kernel, fused epilogue, optional worker team; a session packs a port or constant right operand once per version | Elementwise ops are not threaded; transposed operands in the pullback are packed on every call |
 | 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | `src/compile/`, over all tape ops, with SGD and Adam / AdamW | — |
+| 07 Training state | Groups, schedules, clipping, weighted accumulation, transactional step, checkpoints | `src/train/`: runtime-sized, parameters stay in the session's tensors; same bytes as the guide's module | The data stream position is one `rng` word; the caller defines what it means |
+| 08 MNIST | IDX loading, masked batches, validation selection, held-out test | `examples/train_mnist.zig`, `src/data/idx.zig`, ignored labels, `Session.forward` | Single-threaded; one fixed architecture |
 
 The unified engine's eager tape still allocates on every step. A `Session` does not allocate after `bind`, which is the path for a real-time thread; no audio-thread harness exists to prove the timing side.
+
+## MNIST run
+
+2026-12-31, Apple M3 Pro, `zig build mnist` (ReleaseSafe, `strict`), about 29 s including the build. Validation cross-entropy after epochs 1 to 8: 0.225704, 0.170623, 0.142461, 0.132369, 0.123406, 0.120731, 0.117783, 0.116644. Epoch 8 was selected. Test cross-entropy 0.093580, accuracy 97.17% (9717 / 10000). These equal the figures guide 08 reports. That agreement is between two Zig implementations of one design, not with an outside framework.
 
 ## Built beyond the guides
 
@@ -86,7 +92,7 @@ The plan in the research notes names four cross-checks. Where this repository st
 |---|---|
 | Operator gradients against finite differences | Done for every tape op |
 | Kernel parity against an outside reference (PyTorch, tinygrad) | **Not done.** Every reference so far is in-repo: f64 loops, the scalar oracle, Accelerate for matmul |
-| Data rendering / preprocessing parity | Not applicable yet: there is no data pipeline |
+| Data rendering / preprocessing parity | Not done against an outside loader. The IDX reader is checked against synthetic files |
 | Training trajectory against a reference run | Not done |
 | Bit-exact quantizer against a Python reference | **Not done.** The quantizer is self-consistent and matches the documented conventions, but has not been compared byte-for-byte with one |
 

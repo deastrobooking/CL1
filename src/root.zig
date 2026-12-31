@@ -5,7 +5,9 @@
 //!   ops       semantic schema and CPU kernels
 //!   autograd  eager tape with logical gradients; one set of derivative rules
 //!   compile   lowers a tape into a prepared, allocation-free program
-//!   nn        layers, losses, optimizers
+//!   nn        layers, losses, simple optimizers
+//!   train     parameter groups, schedules, checkpoints
+//!   data      dataset file formats
 //!   memory    fixed-workspace planning
 //!   research  reference kernels that have not yet earned a registry entry
 pub const layout = @import("core/layout.zig");
@@ -23,6 +25,10 @@ pub const compile = struct {
 pub const nn = struct {
     pub const layers = @import("nn/layers.zig");
     pub const optim = @import("nn/optim.zig");
+};
+pub const train = @import("train/optimizer.zig");
+pub const data = struct {
+    pub const idx = @import("data/idx.zig");
 };
 pub const quant = @import("quant/quant.zig");
 pub const memory = struct {
@@ -42,6 +48,7 @@ pub const ValueId = autograd.ValueId;
 pub const Grads = autograd.Grads;
 pub const Program = compile.program.Program;
 pub const Session = compile.session.Session;
+pub const Optimizer = train.Optimizer;
 
 test {
     const std = @import("std");
@@ -49,5 +56,6 @@ test {
     std.testing.refAllDecls(nn);
     std.testing.refAllDecls(memory);
     std.testing.refAllDecls(compile);
+    std.testing.refAllDecls(data);
     std.testing.refAllDecls(research);
 }

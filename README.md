@@ -9,10 +9,11 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 153 tests: unified engine plus the five guide modules
+tools/zig build test                          # 172 tests: the engine, the guide modules and the MNIST application
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then an int8 weight check
+tools/zig build mnist                         # train and test on MNIST (needs the data, see below)
 tools/zig build bench                         # baseline performance numbers
 ```
 
@@ -64,6 +65,32 @@ for (0..100) |_| _ = try session.train(.{ .sgd = .{ .lr = 0.1 } });
 
 Parameters may be disjoint slices of one flat buffer, provided the ports are the only handles on it. While the session lives it owns every write: load the next batch with `session.input(id)` and new class labels with `session.labels(loss_id)`. Under `strict`, a program's results equal the eager tape's bit for bit.
 
+## Training state and checkpoints
+
+`cl1.Optimizer` adds parameter groups, warmup and decay schedules, momentum, Adam and AdamW, global norm clipping and sample-weighted accumulation. A step is all or nothing, and a checkpoint resumes training bit for bit.
+
+```zig
+var opt = try cl1.Optimizer.init(gpa, .{
+    .schema = 1,                              // names the model
+    .algorithm = .adamw,
+    .schedule = .{ .curve = .cosine, .peak = 0.003, .floor = 0.0002, .warm = 100, .span = 3339 },
+    .groups = &.{ .{ .key = 101, .len = w_len, .decay = 0.01 }, .{ .key = 102, .len = b_len } },
+    .clip = 5,
+}, seed);
+defer opt.deinit();
+
+const r = try session.run();
+try opt.add(&.{ try r.grad(w_id), try r.grad(b_id) }, batch_len, opt.rng);
+_ = try session.step(&opt, &.{ w_id, b_id });      // parameters, in group order
+try session.save(&opt, &.{ w_id, b_id }, io, dir, "state.bin");
+```
+
+`session.forward()` runs only the forward half of a training program, for validation. A class target of `cl1.cpu.ignore_label` removes that row from the cross-entropy, for the padding of a short batch. `session.accumulate()` / `apply()` remain as the simple route with `nn.optim`.
+
+## MNIST
+
+`tools/zig build mnist -- [directory] [--fma]` is the application of guide 08: a 784-64-10 network, a 55000/5000 split, the best validation checkpoint kept and restored, and the test set read only after that choice. The data is not in the repository. Unpack the four IDX files into `data/mnist/` (ignored by git); the guide lists where to get them and their checksums. The checkpoint `mnist-best.bin` is written beside them.
+
 ## Layout
 
 | Path | Contents | Status |
@@ -72,13 +99,15 @@ Parameters may be disjoint slices of one flat buffer, provided the ports are the
 | [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; Clifford product | Tested |
 | [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints; the derivative rules both paths share | Tested |
 | [src/compile/](src/compile/) | Lowers a tape to an immutable program; allocation-free session | Tested against the eager tape |
-| [src/nn/](src/nn/) | Linear layer, MSE, SGD, Adam / AdamW | Tested |
+| [src/nn/](src/nn/) | Linear layer, MSE, simple SGD and Adam / AdamW | Tested |
+| [src/train/](src/train/) | Parameter groups, schedules, clipping, accumulation, checkpoints | Tested byte for byte against guide 07 |
+| [src/data/](src/data/) | Checked IDX (MNIST) reader and batch gather | Tested |
 | [src/quant/](src/quant/) | Round-half-even quantizer, fake-quant, fixed-point requantize, int8 product | Tested against in-repo references only |
-| [src/guides/](src/guides/) | The five guide modules, verbatim apart from 0.17 ports | Tested; kept as references |
+| [src/guides/](src/guides/) | Six guide modules, verbatim apart from 0.17 ports | Tested; kept as references |
 | [src/memory/](src/memory/) | Fixed-workspace planner and independent verifier | Tested; places every program's buffers |
 | [src/research/](src/research/) | Tensor train, latent refinement, state-space scan, optical readout | Reference kernels, outside the tape |
 | [bench/](bench/) | Baseline harness | Runs |
-| [examples/](examples/) | XOR regression; three-class classifier with int8 check | Run |
+| [examples/](examples/) | XOR regression; three-class classifier with int8 check; MNIST | Run |
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is built, what is not, and the order of the remaining work. [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) sets the rules for bringing in outside projects.
 
@@ -93,7 +122,9 @@ Parameters may be disjoint slices of one flat buffer, provided the ports are the
 | 04 | [Zig_Immutable_Execution_Plans.md](docs/Zig_Immutable_Execution_Plans.md) | `g04_plans.zig` | Yes: `src/compile/`; fuses matmul + bias + relu and mul + add |
 | 05 | [Zig_CPU_Kernels.md](docs/Zig_CPU_Kernels.md) | `g05_kernels.zig` | Yes: `src/ops/gemm.zig` binds its engine and worker team; sessions keep packed operands |
 | 06 | [Zig_Training_Engine.md](docs/Zig_Training_Engine.md) | `g06_engine.zig` | Yes: `src/compile/` |
+| 07 | [Zig_Optimizers_and_Training_State.md](docs/Zig_Optimizers_and_Training_State.md) | `g07_optim.zig` | Yes: `src/train/`, same checkpoint format |
+| 08 | [Zig_MNIST_Training.md](docs/Zig_MNIST_Training.md) | — | Yes: `examples/train_mnist.zig` and `src/data/`, rebuilt on the unified engine; it reproduces the guide's reported losses and accuracies |
 
 ## Porting note
 
-The guides validate their source on Zig 0.15.2; this tree targets 0.17.1. Guides 02, 03, 04 and 06 compile and pass unchanged. Guide 05 needed its worker team moved to `std.Io.Mutex` / `std.Io.Condition`, and the two benchmark `main` functions (guides 04 and 05) were dropped because they use the removed 0.15 timer and argument APIs. Guide 01's embedded source needs one change: `std.meta.fields(Op).len` becomes `@typeInfo(Op).@"enum".field_names.len`.
+The guides validate their source on Zig 0.15.2; this tree targets 0.17.1. Guides 02, 03, 04 and 06 compile and pass unchanged. Guide 07 needed `save` and `load` moved to the `std.Io` file API. Guide 05 needed its worker team moved to `std.Io.Mutex` / `std.Io.Condition`, and the two benchmark `main` functions (guides 04 and 05) were dropped because they use the removed 0.15 timer and argument APIs. Guide 01's embedded source needs one change: `std.meta.fields(Op).len` becomes `@typeInfo(Op).@"enum".field_names.len`.

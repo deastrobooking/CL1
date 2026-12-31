@@ -120,6 +120,10 @@ pub fn sum(x: Tensor) Error!f32 {
     return @floatCast(acc);
 }
 
+/// A row with this target takes no part: no loss, no gradient, and it does
+/// not count in the mean. For the unused rows of a short final batch.
+pub const ignore_label = std.math.maxInt(u32);
+
 /// Mean softmax cross-entropy over a batch of logits [batch, classes] with
 /// integer class targets. Fused and stable: log-sum-exp with the row
 /// maximum removed, and no probability tensor is materialized.
@@ -130,11 +134,19 @@ pub fn softmaxCrossEntropy(logits: Tensor, targets: []const u32, dlogits: ?[]f32
     const batch = logits.l.d[0];
     const classes = logits.l.d[1];
     if (batch == 0 or classes == 0 or targets.len != batch) return error.Shape;
-    for (targets) |t| if (t >= classes) return error.Bounds;
+    var active: usize = 0;
+    for (targets) |t| {
+        if (t == ignore_label) continue;
+        if (t >= classes) return error.Bounds;
+        active += 1;
+    }
+    // A mean over no rows has no value.
+    if (active == 0) return error.Shape;
     const xd = logits.st.data;
-    const inv: f64 = 1.0 / @as(f64, @floatFromInt(batch));
+    const inv: f64 = 1.0 / @as(f64, @floatFromInt(active));
     var loss: f64 = 0;
     for (0..batch) |b| {
+        if (targets[b] == ignore_label) continue;
         var peak = -std.math.inf(f32);
         for (0..classes) |j| peak = @max(peak, xd[at2(logits.l, b, j)]);
         var total: f64 = 0;

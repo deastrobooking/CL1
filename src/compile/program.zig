@@ -107,6 +107,8 @@ pub const Program = struct {
     values: []Value,
     nodes: []Node,
     code: []Instr,
+    /// The instructions before the backward pass: `code[0..forward]`.
+    forward: usize,
     lifetimes: []Lifetime,
     targets: []u32,
     /// f32 elements a session must provide: planned buffers, then scratch.
@@ -279,6 +281,8 @@ pub const Program = struct {
             try code.append(a, .{ .eval = @intCast(j) });
         }
 
+        const forward = code.items.len;
+
         // Backward: descending node order is reverse topological.
         if (loss) |l| if (targets.len != 0) {
             const defined = try t.alloc(bool, tv.len);
@@ -309,6 +313,7 @@ pub const Program = struct {
             .values = values,
             .nodes = nodes,
             .code = code.items,
+            .forward = forward,
             .lifetimes = lifetimes,
             .targets = targets,
             .workspace_len = 0,

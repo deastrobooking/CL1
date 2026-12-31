@@ -43,6 +43,34 @@ pub fn build(b: *std.Build) void {
         b.step(e[0], e[2]).dependOn(&b.addRunArtifact(exe).step);
     }
 
+    // zig build mnist -- [data directory] [--fma]. The data is not part of the
+    // repository; the tests of the application use synthetic images. Always
+    // optimized: a Debug run takes far too long to be useful.
+    const mnist_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/train_mnist.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "cl1", .module = mod }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(mnist_tests).step);
+    const release = b.addModule("cl1_release", .{
+        .root_source_file = b.path("src/root.zig"),
+        .target = target,
+        .optimize = .ReleaseSafe,
+    });
+    const mnist = b.addExecutable(.{
+        .name = "train_mnist",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/train_mnist.zig"),
+            .target = target,
+            .optimize = .ReleaseSafe,
+            .imports = &.{.{ .name = "cl1", .module = release }},
+        }),
+    });
+    const run_mnist = b.addRunArtifact(mnist);
+    run_mnist.addPassthruArgs();
+    b.step("mnist", "Train and test on MNIST (guide 08)").dependOn(&run_mnist.step);
+
     // zig build bench -- always ReleaseFast, numbers are meaningless otherwise
     const bench_mod = b.addModule("cl1_fast", .{
         .root_source_file = b.path("src/root.zig"),
