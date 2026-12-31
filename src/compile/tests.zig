@@ -539,3 +539,79 @@ fn lifecycle(a: std.mem.Allocator) !void {
 test "lower and bind unwind on every allocation failure" {
     try T.checkAllAllocationFailures(alloc, lifecycle, .{});
 }
+
+fn convnet(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[2,6,6,2], k1[3,3,2,3], b[3], k2[2,2,3,4], w[16,5] }: two layers, so
+    // the second needs the input pullback, with both kinds of pooling.
+    const u = try t.add(try t.conv2d(v[0], v[1], .{ .padding = 1 }), v[2]);
+    const p = try t.relu(try t.pool2d(u, .{ .size = 2, .stride = 2 }));
+    const q = try t.pool2d(try t.conv2d(p, v[3], .{}), .{ .kind = .average, .size = 2, .stride = 1 });
+    // A transposed image is a strided operand: copied through scratch.
+    const r = try t.pool2d(try t.permute2(v[0], 1, 2), .{ .size = 3, .stride = 3 });
+    const flat = try t.reshape(q, &.{ 2, 4 });
+    const joined = try t.matmul(flat, try t.slice(v[4], 0, 0, 4, 1));
+    const ce = try t.softmaxCrossEntropy(joined, &.{ 4, 1 });
+    return t.add(try t.sum(r), ce);
+}
+const convnet_shapes: []const []const usize = &.{ &.{ 2, 6, 6, 2 }, &.{ 3, 3, 2, 3 }, &.{3}, &.{ 2, 2, 3, 4 }, &.{ 16, 5 } };
+
+test "convolution and pooling programs equal the eager tape" {
+    for ([_]schema.NumericPolicy{ .strict, .fma_allowed }) |policy| {
+        try parity(convnet, convnet_shapes, &.{ 0, 1, 2, 3, 4 }, policy, 0);
+        // A frozen image: the input pullback of the first layer is pruned.
+        try parity(convnet, convnet_shapes, &.{ 1, 3 }, policy, 0);
+        // Only the second filter: its pullback reads a computed image, which
+        // must therefore outlive the forward pass.
+        try parity(convnet, convnet_shapes, &.{3}, policy, 0);
+        try parity(stridedConv, strided_shapes, &.{1}, policy, 0);
+    }
+}
+
+fn stridedConv(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[1,5,4,2], k[2,2,2,3] }: nothing else needs scratch, so the plan
+    // must reserve it for the dense copy of the transposed image.
+    return t.sum(try t.conv2d(try t.permute2(v[0], 1, 2), v[1], .{}));
+}
+const strided_shapes: []const []const usize = &.{ &.{ 1, 5, 4, 2 }, &.{ 2, 2, 2, 3 } };
+
+fn convChain(t: *Tape, v: []const ValueId) !ValueId {
+    // { x[1,4,4,1], k[3,3,1,2], b[2] }
+    const u = try t.add(try t.conv2d(v[0], v[1], .{ .padding = 1 }), v[2]);
+    return t.sum(try t.tanh(try t.pool2d(u, .{ .size = 2, .stride = 2 })));
+}
+
+test "gradients through convolution, bias and pooling match finite differences" {
+    const shapes: []const []const usize = &.{ &.{ 1, 4, 4, 1 }, &.{ 3, 3, 1, 2 }, &.{2} };
+    var tensors: [3]Tensor = undefined;
+    for (shapes, &tensors, 0..) |sh, *t, i| t.* = try filled(sh, i + 1);
+    defer for (&tensors) |*t| t.deinit();
+    const eval = struct {
+        fn loss(ts: *const [3]Tensor, grads: ?*autograd.Grads, ids: *[3]ValueId) !f32 {
+            var tape = Tape.init(alloc);
+            defer tape.deinit();
+            for (ids, ts) |*id, t| id.* = try tape.leaf(t, true);
+            const out = try convChain(&tape, ids);
+            if (grads) |g| g.* = try tape.backward(alloc, out);
+            return (try tape.value(out)).st.data[0];
+        }
+    }.loss;
+    var ids: [3]ValueId = undefined;
+    var grads: autograd.Grads = undefined;
+    _ = try eval(&tensors, &grads, &ids);
+    defer grads.deinit();
+    var saved: [3][]f32 = undefined;
+    for (&saved, ids) |*s, id| s.* = @constCast(grads.get(id).?);
+    const h = 1.0 / 256.0;
+    for (&tensors, saved) |*t, g| {
+        for (t.st.data, g) |*v, want| {
+            const old = v.*;
+            var other: [3]ValueId = undefined;
+            v.* = old + h;
+            const hi = try eval(&tensors, null, &other);
+            v.* = old - h;
+            const lo = try eval(&tensors, null, &other);
+            v.* = old;
+            try T.expectApproxEqAbs((hi - lo) / (2 * h), want, 2e-3);
+        }
+    }
+}

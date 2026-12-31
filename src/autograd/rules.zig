@@ -15,6 +15,7 @@ const cpu = @import("../ops/cpu.zig");
 const quant = @import("../quant/quant.zig");
 const schema = @import("../ops/schema.zig");
 const gemm = @import("../ops/gemm.zig");
+const spatial = @import("../ops/spatial.zig");
 
 const A = std.mem.Allocator;
 const Tensor = core.Tensor;
@@ -26,6 +27,9 @@ pub const Op = union(enum) {
     matmul,
     sum,
     geometric,
+    /// Images in the first operand, filters in the second.
+    conv2d: spatial.ConvOptions,
+    pool2d: spatial.PoolOptions,
     /// Integer class targets, one per batch row.
     softmax_ce: []u32,
     fake_quant: quant.Params,
@@ -35,8 +39,8 @@ pub const Op = union(enum) {
 
     pub fn isBinary(op: Op) bool {
         return switch (op) {
-            .binary, .matmul, .geometric => true,
-            .unary, .sum, .view, .softmax_ce, .fake_quant => false,
+            .binary, .matmul, .geometric, .conv2d => true,
+            .pool2d, .unary, .sum, .view, .softmax_ce, .fake_quant => false,
         };
     }
 };
@@ -56,7 +60,9 @@ pub fn reads(op: Op, dx: bool, dy: bool) Reads {
     if (!dx and !dy) return .{};
     return switch (op) {
         .binary => |b| if (b == .mul) .{ .x = dy, .y = dx } else .{},
-        .matmul => .{ .x = dy, .y = dx },
+        .matmul, .conv2d => .{ .x = dy, .y = dx },
+        // Max pooling finds its winners again; an average needs nothing.
+        .pool2d => |p| .{ .x = p.kind == .max },
         .unary => |u| .{ .out = u != .neg },
         .geometric => .{ .x = true, .y = true },
         .softmax_ce, .fake_quant => .{ .x = true },
@@ -76,6 +82,23 @@ pub fn eval(cx: Context, op: Op, x: Tensor, y: Tensor, out: []f32) !void {
         },
         .sum => out[0] = try cpu.sum(x),
         .geometric => try cpu.geometric(x, y, out),
+        .conv2d => |o| {
+            const c = try spatial.Conv.init(x.l, y.l, o);
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            const w = try cpu.Dense.of(cx.scratch, y);
+            defer w.deinit(cx.scratch);
+            switch (cx.policy) {
+                .strict => spatial.conv(false, c, a.data, w.data, out),
+                .fma_allowed => spatial.conv(true, c, a.data, w.data, out),
+            }
+        },
+        .pool2d => |o| {
+            const p = try spatial.Pool.init(x.l, o);
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            spatial.pool(p, a.data, out);
+        },
         .softmax_ce => |targets| out[0] = try cpu.softmaxCrossEntropy(x, targets, null, 1),
         .fake_quant => |p| {
             const src = try cpu.Dense.of(cx.scratch, x);
@@ -84,6 +107,20 @@ pub fn eval(cx: Context, op: Op, x: Tensor, y: Tensor, out: []f32) !void {
         },
         .view => unreachable,
     }
+}
+
+/// d[map.pos(j)] += sign * g[j]. An operand whose shape is the output's
+/// trailing axes, such as a channel bias, repeats every `d.len` elements and
+/// needs no index arithmetic. Both orders add in ascending j.
+fn reduceInto(d: []f32, operand: Layout, out: Layout, map: Layout, g: []const f32, sign: f32) void {
+    const suffix = operand.rank <= out.rank and
+        std.mem.eql(usize, operand.d[0..operand.rank], out.d[out.rank - operand.rank .. out.rank]);
+    if (suffix and d.len != 0) {
+        var at: usize = 0;
+        while (at < g.len) : (at += d.len) {
+            for (d, g[at..][0..d.len]) |*v, gj| v.* += sign * gj;
+        }
+    } else for (g, 0..) |gj, j| d[map.pos(j)] += sign * gj;
 }
 
 /// Accumulates the vector-Jacobian product of `op` into `dx` and `dy`, which
@@ -99,13 +136,9 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
             const ly = try (try Layout.dense(y.dims())).expand(out.l);
             switch (b) {
                 .add, .sub => {
-                    if (dx) |d| for (g, 0..) |gj, j| {
-                        d[lx.pos(j)] += gj;
-                    };
+                    if (dx) |d| reduceInto(d, x.l, out.l, lx, g, 1);
                     const sgn: f32 = if (b == .add) 1 else -1;
-                    if (dy) |d| for (g, 0..) |gj, j| {
-                        d[ly.pos(j)] += sgn * gj;
-                    };
+                    if (dy) |d| reduceInto(d, y.l, out.l, ly, g, sgn);
                 },
                 // Only the other operand is read, so the one being
                 // differentiated may already have been released.
@@ -150,6 +183,30 @@ pub fn pull(cx: Context, op: Op, x: Tensor, y: Tensor, out: Tensor, g: []const f
             try cpu.geometricPull(x, y, g, null, dy);
         } else {
             try cpu.geometricPull(x, y, g, dx, dy);
+        },
+        .conv2d => |o| {
+            const c = try spatial.Conv.init(x.l, y.l, o);
+            const fused = cx.policy == .fma_allowed;
+            // Each derivative reads only the other operand.
+            if (dx) |d| {
+                const w = try cpu.Dense.of(cx.scratch, y);
+                defer w.deinit(cx.scratch);
+                if (fused) spatial.convInputPull(true, c, g, w.data, d) else spatial.convInputPull(false, c, g, w.data, d);
+            }
+            if (dy) |d| {
+                const a = try cpu.Dense.of(cx.scratch, x);
+                defer a.deinit(cx.scratch);
+                if (fused) spatial.convWeightPull(true, c, a.data, g, d) else spatial.convWeightPull(false, c, a.data, g, d);
+            }
+        },
+        .pool2d => |o| {
+            const d = dx orelse return;
+            const p = try spatial.Pool.init(x.l, o);
+            // An average reads no input, which may have been released.
+            if (o.kind == .average) return spatial.poolPull(p, &.{}, g, d);
+            const a = try cpu.Dense.of(cx.scratch, x);
+            defer a.deinit(cx.scratch);
+            spatial.poolPull(p, a.data, g, d);
         },
         .softmax_ce => |targets| _ = try cpu.softmaxCrossEntropy(x, targets, dx orelse return, g[0]),
         .fake_quant => |p| {

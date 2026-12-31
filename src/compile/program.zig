@@ -485,7 +485,9 @@ pub const Program = struct {
                 const node = p.nodes[j];
                 const x = p.values[node.in[0]];
                 const y = p.values[node.in[1]];
-                if (node.op == .fake_quant) return x.count + slack;
+                if (node.op == .fake_quant or node.op == .pool2d) return x.count + slack;
+                // Dense copies of strided operands.
+                if (node.op == .conv2d) return x.count + y.count + 2 * slack;
                 if (node.op != .matmul or p.policy != .fma_allowed) return 0;
                 const m = x.l.d[0];
                 const k = x.l.d[1];

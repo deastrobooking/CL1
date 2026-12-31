@@ -9,7 +9,7 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 172 tests: the engine, the guide modules and the MNIST application
+tools/zig build test                          # 180 tests: the engine, the guide modules and the MNIST application
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then an int8 weight check
@@ -89,14 +89,19 @@ try session.save(&opt, &.{ w_id, b_id }, io, dir, "state.bin");
 
 ## MNIST
 
-`tools/zig build mnist -- [directory] [--fma]` is the application of guide 08: a 784-64-10 network, a 55000/5000 split, the best validation checkpoint kept and restored, and the test set read only after that choice. The data is not in the repository. Unpack the four IDX files into `data/mnist/` (ignored by git); the guide lists where to get them and their checksums. The checkpoint `mnist-best.bin` is written beside them.
+`tools/zig build mnist -- [directory] [--cnn] [--strict | --fma]` is the application of guides 08 and 09: a 784-64-10 network, or with `--cnn` a convolutional one (5x5 convolution to 8 channels, 2x2 max pooling, ReLU, linear classifier). Both use a 55000/5000 split, the best validation checkpoint kept and restored, and the test set read only after that choice. The data is not in the repository. Unpack the four IDX files into `data/mnist/` (ignored by git); the guide lists where to get them and their checksums. The checkpoint (`mnist-best.bin` or `cnn-best.bin`) is written beside them.
+
+| | dense | convolutional |
+|---|---|---|
+| Parameters | 50,890 | 15,898 |
+| Test errors out of 10,000 | 283 | 158 |
 
 ## Layout
 
 | Path | Contents | Status |
 |---|---|---|
 | [src/core/](src/core/) | Signed strided layouts, alias classifier, storage, tensor handles, saved versions | Tested |
-| [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; Clifford product | Tested |
+| [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; 2-D convolution and pooling; Clifford product | Tested |
 | [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints; the derivative rules both paths share | Tested |
 | [src/compile/](src/compile/) | Lowers a tape to an immutable program; allocation-free session | Tested against the eager tape |
 | [src/nn/](src/nn/) | Linear layer, MSE, simple SGD and Adam / AdamW | Tested |
@@ -124,6 +129,7 @@ try session.save(&opt, &.{ w_id, b_id }, io, dir, "state.bin");
 | 06 | [Zig_Training_Engine.md](docs/Zig_Training_Engine.md) | `g06_engine.zig` | Yes: `src/compile/` |
 | 07 | [Zig_Optimizers_and_Training_State.md](docs/Zig_Optimizers_and_Training_State.md) | `g07_optim.zig` | Yes: `src/train/`, same checkpoint format |
 | 08 | [Zig_MNIST_Training.md](docs/Zig_MNIST_Training.md) | — | Yes: `examples/train_mnist.zig` and `src/data/`, rebuilt on the unified engine; it reproduces the guide's reported losses and accuracies |
+| 09 | [Zig_MNIST_CNN.md](docs/Zig_MNIST_CNN.md) | — | Yes: `src/ops/spatial.zig`, `conv2d` / `pool2d` in the tape and programs, `--cnn` in the MNIST application; same confusion matrix as the guide |
 
 ## Porting note
 

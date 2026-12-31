@@ -20,6 +20,9 @@ pub const OpId = enum(u32) {
     softmax_cross_entropy = 49,
     fake_quant = 56,
     geometric = 64,
+    conv2d = 80,
+    max_pool2d = 81,
+    avg_pool2d = 82,
 };
 pub const extension_base: u32 = 0x8000_0000;
 
@@ -36,6 +39,10 @@ pub const Family = enum {
     quantizer,
     /// Bilinear over a protected trailing coefficient axis (Clifford).
     structured_bilinear,
+    /// Bilinear over sliding windows of an NHWC image.
+    spatial_product,
+    /// Window reduction over an NHWC image.
+    spatial_pool,
 };
 
 pub const Effects = enum { pure };
@@ -90,6 +97,9 @@ pub const registry = [_]Spec{
     .{ .id = .softmax_cross_entropy, .name = "softmax_cross_entropy", .family = .fused_loss, .arity = 1, .saves = .{ .in0 = true } },
     .{ .id = .fake_quant, .name = "fake_quant", .family = .quantizer, .arity = 1, .saves = .{ .in0 = true } },
     .{ .id = .geometric, .name = "geometric", .family = .structured_bilinear, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
+    .{ .id = .conv2d, .name = "conv2d", .family = .spatial_product, .arity = 2, .saves = .{ .in0 = true, .in1 = true } },
+    .{ .id = .max_pool2d, .name = "max_pool2d", .family = .spatial_pool, .arity = 1, .saves = .{ .in0 = true } },
+    .{ .id = .avg_pool2d, .name = "avg_pool2d", .family = .spatial_pool, .arity = 1, .saves = .{} },
 };
 
 comptime {

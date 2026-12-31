@@ -31,6 +31,7 @@ const schema = @import("../ops/schema.zig");
 const quant = @import("../quant/quant.zig");
 const rules = @import("rules.zig");
 const gemm = @import("../ops/gemm.zig");
+const spatial = @import("../ops/spatial.zig");
 
 const A = std.mem.Allocator;
 const Tensor = core.Tensor;
@@ -282,6 +283,19 @@ pub const Tape = struct {
         const x = try tape.value(a);
         _ = try cpu.geometricCheck(x, try tape.value(b));
         return tape.apply(.geometric, a, b, x.dims());
+    }
+
+    /// Cross-correlation of images [n, h, w, ci] with filters
+    /// [kh, kw, ci, co], giving [n, oh, ow, co]. Add a [co] value for a bias.
+    pub fn conv2d(tape: *Tape, x: ValueId, w: ValueId, o: spatial.ConvOptions) !ValueId {
+        const c = try spatial.Conv.init((try tape.value(x)).l, (try tape.value(w)).l, o);
+        return tape.apply(.{ .conv2d = o }, x, w, &c.shape());
+    }
+
+    /// Max or average pooling of images [n, h, w, c].
+    pub fn pool2d(tape: *Tape, a: ValueId, o: spatial.PoolOptions) !ValueId {
+        const p = try spatial.Pool.init((try tape.value(a)).l, o);
+        return tape.apply(.{ .pool2d = o }, a, a, &p.shape());
     }
 
     // Views share the parent's storage. Each records its own index map so

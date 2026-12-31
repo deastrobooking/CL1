@@ -20,7 +20,8 @@ The structured operations (Clifford, tensor train, scan) reuse the same layout, 
 | 05 Kernels | Packed register-blocked GEMM, worker team | `src/ops/gemm.zig`: packed kernel, fused epilogue, optional worker team; a session packs a port or constant right operand once per version | Elementwise ops are not threaded; transposed operands in the pullback are packed on every call |
 | 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | `src/compile/`, over all tape ops, with SGD and Adam / AdamW | — |
 | 07 Training state | Groups, schedules, clipping, weighted accumulation, transactional step, checkpoints | `src/train/`: runtime-sized, parameters stay in the session's tensors; same bytes as the guide's module | The data stream position is one `rng` word; the caller defines what it means |
-| 08 MNIST | IDX loading, masked batches, validation selection, held-out test | `examples/train_mnist.zig`, `src/data/idx.zig`, ignored labels, `Session.forward` | Single-threaded; one fixed architecture |
+| 08 MNIST | IDX loading, masked batches, validation selection, held-out test | `examples/train_mnist.zig`, `src/data/idx.zig`, ignored labels, `Session.forward` | Single-threaded |
+| 09 CNN | NHWC convolution, max and average pooling with gradients, compiled into the plan | `src/ops/spatial.zig` (runtime geometry: stride, padding, dilation), `Tape.conv2d` / `pool2d`, `--cnn` | No fusion of bias, pooling and ReLU; workspace is 3,211,280 floats against the guide's 2,611,200; single-threaded; symmetric zero padding only |
 
 The unified engine's eager tape still allocates on every step. A `Session` does not allocate after `bind`, which is the path for a real-time thread; no audio-thread harness exists to prove the timing side.
 
@@ -28,12 +29,14 @@ The unified engine's eager tape still allocates on every step. A `Session` does 
 
 2026-12-31, Apple M3 Pro, `zig build mnist` (ReleaseSafe, `strict`), about 29 s including the build. Validation cross-entropy after epochs 1 to 8: 0.225704, 0.170623, 0.142461, 0.132369, 0.123406, 0.120731, 0.117783, 0.116644. Epoch 8 was selected. Test cross-entropy 0.093580, accuracy 97.17% (9717 / 10000). These equal the figures guide 08 reports. That agreement is between two Zig implementations of one design, not with an outside framework.
 
+The same day, `zig build mnist -- --cnn` (`fma_allowed`), about 80 s including the build: epoch 8 selected, validation cross-entropy 0.064500, test cross-entropy 0.047448, accuracy 98.42% (9842 / 10000). The confusion matrix is identical to guide 09's. Its cross-entropies (0.064514 and 0.047451, measured on x86) differ from these in the fifth or sixth decimal.
+
 ## Built beyond the guides
 
 | Piece | Where | Notes |
 |---|---|---|
 | Operator schema, stable 32-bit ids, numeric policy | `src/ops/schema.zig` | Policy is honoured by `Tape.policy` (`strict` or `fma_allowed`) |
-| Ops: add, sub, mul, neg, relu, tanh, matmul, sum, mean | `src/ops/cpu.zig`, tape | Elementwise ops take any strided layout |
+| Ops: add, sub, mul, neg, relu, tanh, matmul, sum, mean, conv2d, max and average pooling | `src/ops/cpu.zig`, `spatial.zig`, tape | Elementwise ops take any strided layout |
 | Fused softmax cross-entropy | `src/ops/cpu.zig`, tape | Stable log-sum-exp; no probability tensor recorded |
 | Clifford geometric product | `src/ops/clifford.zig`, tape | The structured-op gate: all 64 blade products against a scalar oracle |
 | Linear, MSE, SGD, Adam, AdamW | `src/nn/` | |
@@ -73,7 +76,7 @@ Readings: the packed kernel closes a factor of 12 of the matmul gap on one threa
 
 ## Kernel notes: what was taken and what was changed
 
-The "hard function" kernel notes were used as a specification, not copied. Differences worth knowing:
+The "hard function" kernel notes ([features/research1.md](features/research1.md)) were used as a specification, not copied. Differences worth knowing:
 
 - **Shapes and alignment.** The notes use comptime shapes and 32-byte aligned pointers. The engine uses runtime shapes and unaligned vector loads, as guide 05 does. Comptime-shaped kernels remain an option for the embedded runtime.
 - **Rounding.** The notes' `fakeQuantForward` calls `@round` (half away from zero) while describing half-to-even. `quant.roundHalfEven` is the only rounding used here.
@@ -82,7 +85,9 @@ The "hard function" kernel notes were used as a specification, not copied. Diffe
 - **Straight-through gradient.** The notes pass the gradient everywhere. The tape node zeroes it where the input was clamped, the behaviour the notes name as their PyTorch reference.
 - **LayerNorm backward** in the notes contains a placeholder loop. LayerNorm is not implemented yet.
 
-Not built from the notes: LayerNorm, conv2d (im2col/col2im), attention, Q-format fixed point, per-channel scales, the calibration loop over a dataset.
+- **Convolution.** The notes go through im2col and a matrix product. The engine convolves directly, as guide 09 does, which avoids the expanded patch matrix.
+
+Not built from the notes: LayerNorm, attention, Q-format fixed point, per-channel scales, the calibration loop over a dataset.
 
 ## Verification status
 
@@ -110,6 +115,6 @@ Control flow in the tape (4.1), multithreaded determinism (4.3), audio publicati
 
 1. Tune the team threshold by measurement on an idle machine.
 2. Weight blob format with a fuzzed reader, then the freestanding int8 runtime for one MLP.
-3. LayerNorm, conv2d, attention.
+3. LayerNorm and attention. For convolutions: faster kernels, measured, and a second convolution block.
 4. Scan as a tape op (kernel and checkpointing already exist in `src/research/ssm.zig`).
 5. **Outside-reference parity harness**: a script that writes golden inputs and outputs from PyTorch or tinygrad, and tests that load them. Deferred; until it exists, nothing is checked against an outside framework.

@@ -17,6 +17,7 @@ pub const schema = @import("ops/schema.zig");
 pub const cpu = @import("ops/cpu.zig");
 pub const clifford = @import("ops/clifford.zig");
 pub const gemm = @import("ops/gemm.zig");
+pub const spatial = @import("ops/spatial.zig");
 pub const autograd = @import("autograd/tape.zig");
 pub const compile = struct {
     pub const program = @import("compile/program.zig");
