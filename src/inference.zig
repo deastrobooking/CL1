@@ -1,6 +1,9 @@
 //! Offline, in-memory entry points for hosts. No I/O, catalog, or training
 //! interface. Jobs allocate, so run on a worker. Caller owns each result.
 const std = @import("std");
+pub const gesture = @import("music/gesture.zig");
+pub const circuit = @import("music/circuit.zig");
+pub const rev = @import("music/rev.zig");
 const net = @import("music/net.zig");
 const pitch = @import("audio/pitch.zig");
 const tracker = @import("music/pitch_model.zig");

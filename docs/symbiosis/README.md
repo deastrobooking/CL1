@@ -1,10 +1,10 @@
 # CL1 × Symbiosis · design notes
 
+[Rev · neural room model and synthetic validation](Rev.md) uses Great Basin’s reflection paths with independent wall, floor and ceiling selectors.
+
 **2026-12-31** · [CL1 d80b9ee](https://github.com/deastrobooking/CL1/tree/d80b9ee0207fa22c5362d946f30ce03fe3c53a11) · [Symbiosis b178a56](https://github.com/ECOSYSTEM313/Symbiosis/tree/b178a56d436e9ceff7193be3381085f1f927fd94) · [Existing integration](../CL1_Symbiosis_Integration.md)
 
-**Build A1 first in the DAW. Run C1 alongside it in the lab.** A1 lets an artist hear and edit an idea in a few seconds. C1 asks whether a tiny model can capture the individual character of a circuit. H1 and L1 can start with the host's existing descriptions, examples and compiler.
-
-These are working names. This folder contains examples and experiments. No assistant has been installed in Symbiosis.
+**[Try the A1 Motion and C1 Circuit native preview](Motion_and_Circuit.md)** in the sibling Symbiosis checkout. The original design discussion follows. H1 and L1 remain proposals.
 
 | Idea | Try today | Next decision |
 |---|---|---|
@@ -84,3 +84,11 @@ Keep development data separate from the DAW. Use synthetic fixtures or deliberat
 | 2026-12-31 | Symbiosis review | H1 and L1 | Which real help question or failing Protein should become the next test case? |
 
 Append replies below with the date, project, topic, example and proposed decision. Link a small reproducible case when possible.
+
+
+### 2026-12-31 · CL1 and Symbiosis · A1 and C1
+
+Based on CL1 `e183d49` and Symbiosis `143c631`. [Reproduction and host guide](Motion_and_Circuit.md).
+
+- **A1** reproduces the two hand-authored lifts in A1.symbiosis. The first version generates editable points with a fixed order. Keep the deterministic baseline until a listening exercise demonstrates a benefit from ranking. No preferences are recorded.
+- **C1** exports [held-out synthetic profile 22](C1.symbiosis-preset) and reproduces voice tolerances from a seed. Both saved methods scored 0.008675% clean error in the lab. With noisy probes the conventional fit reached 0.678007% and the neural fit plus one correction reached 0.678150–0.681128%. Retain the conventional baseline for hardware comparisons. No measured circuit is available in this fixture.

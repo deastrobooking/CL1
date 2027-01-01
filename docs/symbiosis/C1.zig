@@ -2,6 +2,7 @@
 //! part variations. No audio files, measured hardware data or saved weights.
 //! See C1.md for the command and limitations.
 const std = @import("std");
+const Profile = @import("cl1").music.circuit.Profile;
 const net = @import("cl1").music.net;
 const Filter = @import("ir3109");
 const rate = 48000;
@@ -104,6 +105,13 @@ const Score = struct {
         self.worst = @max(self.worst, @sqrt(e / s));
     }
 
+    fn addSaved(self: *Score, truth: Point, profile: Profile) !void {
+        try self.add(truth, .{
+            @as(f64, @floatFromInt(profile.cap_bp)) / 2000,
+            @as(f64, @floatFromInt(profile.divider_bp)) / 2500,
+        });
+    }
+
     fn show(self: Score, method: []const u8) void {
         std.debug.print("{s}   cap {d:.4} pp   share {d:.4} pp   error {d:.6}%   worst {d:.6}%\n", .{
             method, 100 * self.mae[0], 100 * self.mae[1], 100 * @sqrt(self.error_power / self.signal), 100 * self.worst,
@@ -140,7 +148,23 @@ fn graph(s: Shape, g: *net.Graph) anyerror!?net.ValueId {
     return try g.tape.mean(try g.tape.mul(d, d));
 }
 
-fn experiment(a: std.mem.Allocator, comptime stages: usize, seed: u64) !void {
+// The offline experiment can export one held-out synthetic calibration.
+// Use ordinary Symbiosis settings so the rack needs no model or file access.
+fn savePreset(init: std.process.Init, path: []const u8, profile: Profile) !void {
+    const Setting = struct { name: []const u8, value: i32 };
+    const settings = [_]Setting{
+        .{ .name = "MODE", .value = 0 },                    .{ .name = "CUTOFF", .value = 1200 },       .{ .name = "RESO", .value = 30 },
+        .{ .name = "CV AMT", .value = 40 },                 .{ .name = "KEY", .value = 30 },            .{ .name = "DRIVE DB", .value = 0 },
+        .{ .name = "CHARACTER", .value = 100 },             .{ .name = "SPREAD", .value = 0 },          .{ .name = "CAP BP", .value = profile.cap_bp },
+        .{ .name = "DIV BP", .value = profile.divider_bp }, .{ .name = "SEED", .value = profile.seed },
+    };
+    const preset = .{ .symbiosis_preset = @as(u8, 1), .device = .{ .id = @as(u8, 0), .kind = "ir3109", .row = @as(u8, 0), .track = @as(u8, 0), .off = false, .settings = settings, .pads = [0]u16{}, .plugin = null, .sample = null, .protein = null, .device = "" } };
+    const data = try std.json.Stringify.valueAlloc(init.arena.allocator(), preset, .{});
+    try std.Io.Dir.cwd().writeFile(init.io, .{ .sub_path = path, .data = data, .flags = .{ .exclusive = true } });
+}
+
+fn experiment(init: std.process.Init, comptime stages: usize, seed: u64, export_path: ?[]const u8) !void {
+    const a = init.gpa;
     const columns = 12 * stages;
     var mean: [columns]f64 = @splat(0);
     var scale: [columns]f64 = @splat(0);
@@ -180,6 +204,7 @@ fn experiment(a: std.mem.Allocator, comptime stages: usize, seed: u64) !void {
         const result = try (try run.session.forward()).value(run.outputs[0]);
         var score = Score{};
         var refined = Score{};
+        var saved = Score{};
         for (0..test_count) |i| {
             var guess: Point = undefined;
             for (&guess, 0..) |*v, j| {
@@ -188,30 +213,46 @@ fn experiment(a: std.mem.Allocator, comptime stages: usize, seed: u64) !void {
                 v.* = std.math.clamp(y, -1, 1);
             }
             try score.add(held(i), guess);
-            if (stages == 1) try refined.add(held(i), fitPhysical(observations(i, 1, noisy), guess, 1));
+            if (stages == 1) {
+                const fit = fitPhysical(observations(i, 1, noisy), guess, 1);
+                try refined.add(held(i), fit);
+                const profile = try Profile.fromFit(fit, @intCast(seed));
+                try saved.addSaved(held(i), profile);
+                if (seed == 7 and !noisy and i == 22) if (export_path) |path| try savePreset(init, path, profile);
+            }
         }
         std.debug.print("{s}, {d} inputs, {d} params, seed {d}: ", .{ if (noisy) "Noisy" else "Clean", columns, w.count(), seed });
         score.show("CL1");
+        if (stages == 1) saved.show("Saved integer profile in reference simulator");
         if (stages == 1) refined.show("Output model + one solver step");
     }
 }
 
 pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    if (args.len > 2) return error.ExpectedOptionalPresetPath;
+    const path: ?[]const u8 = if (args.len == 2) args[1] else null;
     var stock = Score{};
     for (0..test_count) |i| try stock.add(held(i), nominal);
     stock.show("Nominal");
     for ([_]bool{ false, true }) |noisy| {
         std.debug.print("{s} measurements\n", .{if (noisy) "Noisy" else "Clean"});
+        var saved = Score{};
         var fitted: [3]Score = @splat(.{});
         for (0..test_count) |i| {
             const truth = held(i);
             const target = observations(i, 1, noisy);
-            for (&fitted, 1..) |*f, n| try f.add(truth, fitPhysical(target, nominal, n));
+            for (&fitted, 1..) |*f, n| {
+                const estimate = fitPhysical(target, nominal, n);
+                try f.add(truth, estimate);
+                if (n == 3) try saved.addSaved(truth, try Profile.fromFit(estimate, 7));
+            }
         }
         for (fitted, [_][]const u8{ "One solver step", "Two solver steps", "Three solver steps" }) |f, name| f.show(name);
+        saved.show("Three solver steps saved in integer profile");
     }
     for ([_]u64{ 7, 19, 43 }) |seed| {
-        try experiment(init.gpa, 1, seed);
-        try experiment(init.gpa, 4, seed);
+        try experiment(init, 1, seed, path);
+        try experiment(init, 4, seed, path);
     }
 }

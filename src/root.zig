@@ -47,6 +47,9 @@ pub const audio = struct {
 /// The music model plan's models, their training and decoding.
 pub const music = struct {
     pub const repeat = @import("music/repeat.zig");
+    pub const gesture = @import("music/gesture.zig");
+    pub const circuit = @import("music/circuit.zig");
+    pub const rev = @import("music/rev.zig");
     pub const net = @import("music/net.zig");
     pub const fixtures = @import("music/fixtures.zig");
     pub const labels = @import("music/labels.zig");
@@ -100,6 +103,9 @@ test {
     std.testing.refAllDecls(data);
     std.testing.refAllDecls(audio);
     std.testing.refAllDecls(music);
+    _ = music.gesture;
+    _ = music.rev;
+    _ = music.circuit;
     _ = music.synth.temporal;
     _ = music.synth.instrument;
     std.testing.refAllDecls(research);
