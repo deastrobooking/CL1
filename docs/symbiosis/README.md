@@ -1,5 +1,7 @@
 # CL1 × Symbiosis · design notes
 
+[C4 Forge and D1 Pressure](C4-D1.md) covers the native saturator, keyed compressor and host integration tests.
+
 [Rev · neural room model and synthetic validation](Rev.md) uses Great Basin’s reflection paths with independent wall, floor and ceiling selectors.
 
 **2026-12-31** · [CL1 d80b9ee](https://github.com/deastrobooking/CL1/tree/d80b9ee0207fa22c5362d946f30ce03fe3c53a11) · [Symbiosis b178a56](https://github.com/ECOSYSTEM313/Symbiosis/tree/b178a56d436e9ceff7193be3381085f1f927fd94) · [Existing integration](../CL1_Symbiosis_Integration.md)
