@@ -145,6 +145,8 @@ Both have only been run on synthesized audio. The note thresholds are untuned, a
 
 ## Music model prototypes
 
+[Repeat R1 and Memory R2](docs/CL1_Repeat.md) capture recent audio and repeat frequency bands on beat grids. Build the offline R2 editor with `python3 tools/memory_preview.py`.
+
 [S5 Morph prototype](docs/CL1_Synth_S5.md) adds eight modulation routes, stereo unison, nonlinear filtering, modeled strings and resonators, scene exploration and a native Symbiosis rack instrument. It reuses the frozen S4 checkpoint.
 
 [S4.3 Morph](docs/CL1_Synth_S43.md) adds a second neural oscillator, hard sync, PWM, wavefolding, fractional FM, an amp envelope and stereo effects.

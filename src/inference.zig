@@ -167,3 +167,4 @@ pub const Morph = struct {
 };
 
 pub const flagship = @import("music/flagship.zig");
+pub const repeat = @import("music/repeat.zig");

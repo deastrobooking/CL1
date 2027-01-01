@@ -46,6 +46,7 @@ pub const audio = struct {
 };
 /// The music model plan's models, their training and decoding.
 pub const music = struct {
+    pub const repeat = @import("music/repeat.zig");
     pub const net = @import("music/net.zig");
     pub const fixtures = @import("music/fixtures.zig");
     pub const labels = @import("music/labels.zig");
