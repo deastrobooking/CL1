@@ -7,6 +7,9 @@ const Channel = struct { bend: f32 = 0, pressure: f32 = 0, slide: f32 = 0 };
 const Slot = struct {
     voice: m.Voice,
     channel: u8 = 0,
+    member: u32 = 0,
+    detune: f32 = 0,
+    pan: f32 = 0,
     note: u8 = 0,
     held: bool = false,
     order: u64 = 0,
@@ -26,7 +29,12 @@ pub const Rack = struct {
     spread: f32 = 0.65,
     channels: [16]Channel = @splat(.{}),
     pedal: bool = false,
+    host_lanes: bool = false,
     serial: u64 = 0,
+    priority_keys: @import("stack.zig").Priority = .{},
+    stack_count: usize = 0,
+    stack_gain: f32 = 1,
+    legato: bool = false,
 
     pub fn init(model: *const m.Model, cache: ?*const m.Cache, rate: u32) !Rack {
         var v = try m.Voice.init(model, rate, 0);
@@ -50,6 +58,7 @@ pub const Rack = struct {
     }
     pub fn panic(r: *Rack) void {
         for (&r.slots) |*s| silence(s);
+        r.priority_keys.len = 0;
         r.channels = @splat(.{});
         r.pedal = false;
     }
@@ -105,8 +114,8 @@ pub const Rack = struct {
         if (!s.voice.gate) return;
         var p = r.master;
         const v = &s.voice;
-        const bend = s.expr.bend + if (s.channel > 0 and s.channel < 16) r.channels[0].bend else 0;
-        const pressure = @min(1, s.expr.pressure + if (s.channel > 0 and s.channel < 16) r.channels[0].pressure else 0);
+        const bend = s.expr.bend + if (!r.host_lanes and s.channel > 0 and s.channel < 16) r.channels[0].bend else 0;
+        const pressure = @min(1, s.expr.pressure + if (!r.host_lanes and s.channel > 0 and s.channel < 16) r.channels[0].pressure else 0);
         const slide = s.expr.slide;
         const offset = r.spread * ((v.pitch - 60) / 48 + (v.velocity - 0.5) * 0.35 + bend / 96 + pressure * 0.15 + slide * 0.3);
         if (r.moving) {
@@ -125,7 +134,7 @@ pub const Rack = struct {
         if (r.independent) p.color += r.spread * (v.velocity - 0.5) * 0.4;
         v.patch = p.clean();
         v.pressure = pressure;
-        v.bend = bend;
+        v.bend = if (s.detune == 0) bend else bend + s.detune;
         v.dirty = true;
     }
     fn refresh(r: *Rack) void {
@@ -152,7 +161,63 @@ pub const Rack = struct {
     }
     // Channel 16 (zero-based) is reserved for local pointer/keyboard input.
     fn note(r: *Rack, ch: u8, k: u8, velocity: f32) void {
-        const old = r.find(ch, k);
+        r.hostNote(ch, 0, k, velocity);
+    }
+    /// Native note identifiers distinguish two voices playing the same key.
+    pub fn setStack(r: *Rack, mode: usize, voices: usize, cents: f32, pan: f32) bool {
+        const count = if (mode == 0) 0 else std.math.clamp(voices, 1, 6);
+        const reset = count != r.stack_count or (mode == 2) != r.legato;
+        if (reset) r.panic();
+        r.stack_count = count;
+        r.legato = mode == 2;
+        for (&r.slots, 0..) |*s, i| {
+            const pos = if (count < 2 or i >= count) 0 else 2 * @as(f32, @floatFromInt(i)) / @as(f32, @floatFromInt(count - 1)) - 1;
+            const tune = pos * cents * 0.01;
+            s.pan = pan * pos;
+            if (s.detune != tune) {
+                s.detune = tune;
+                r.update(s);
+            }
+        }
+        r.stack_gain = if (count < 2) 1 else 1 / @sqrt(@as(f32, @floatFromInt(count)));
+        return reset;
+    }
+    fn monoNote(r: *Rack, ch: u8, member: u32, k: u8, velocity: f32) void {
+        const c = if (ch == 16) Channel{} else r.channels[ch];
+        if (!r.priority_keys.change(.{ .lane = ch, .member = member, .note = k, .velocity = velocity, .bend = c.bend, .pressure = c.pressure, .slide = c.slide })) return;
+        for (r.slots[0..r.stack_count]) |*s| {
+            if (r.priority_keys.len == 0) {
+                s.held = false;
+                if (!r.pedal or ch == 16) release(s);
+                continue;
+            }
+            const played = r.priority_keys.keys[r.priority_keys.len - 1];
+            const tied = r.legato and s.voice.gate and s.held;
+            s.channel = played.lane;
+            s.member = played.member;
+            s.note = played.note;
+            s.held = true;
+            s.expr = .{ .bend = played.bend, .pressure = played.pressure, .slide = played.slide };
+            if (tied) {
+                s.voice.pitch = @floatFromInt(played.note);
+                s.voice.velocity = played.velocity;
+            } else {
+                r.serial +%= 1;
+                s.order = r.serial;
+                s.voice.drift = 1;
+                s.tr = r.tr;
+                s.tr.seek(0);
+                s.voice.apply(.{ .at = s.voice.clock, .kind = .{ .on = .{ .pitch = @floatFromInt(played.note), .velocity = played.velocity } } });
+            }
+            r.update(s);
+        }
+    }
+    pub fn hostNote(r: *Rack, ch: u8, member: u32, k: u8, velocity: f32) void {
+        if (ch > 16 or k > 127 or !(velocity >= 0 and velocity <= 1)) return;
+        if (r.stack_count > 0) return r.monoNote(ch, member, k, velocity);
+        const old: ?*Slot = for (&r.slots) |*s| {
+            if (s.voice.gate and s.channel == ch and s.member == member and s.note == k) break s;
+        } else null;
         if (!(velocity > 0)) {
             if (old) |s| {
                 s.held = false;
@@ -165,6 +230,7 @@ pub const Rack = struct {
         s.order = r.serial;
         s.voice.drift = 1;
         s.channel = ch;
+        s.member = member;
         s.note = k;
         s.held = true;
         s.expr = if (ch == 16) .{} else r.channels[ch];
@@ -172,6 +238,32 @@ pub const Rack = struct {
         s.tr.seek(0);
         s.voice.apply(.{ .at = s.voice.clock, .kind = .{ .on = .{ .pitch = @floatFromInt(k), .velocity = velocity } } });
         r.update(s);
+    }
+    pub const Axis = enum { bend, pressure, slide };
+    pub fn express(r: *Rack, lane: u8, member: u32, pitch: ?u7, axis: Axis, value: f32) void {
+        if (lane >= 16 or !std.math.isFinite(value)) return;
+        for (r.priority_keys.keys[0..r.priority_keys.len]) |*played| {
+            if (played.lane != lane or (member != 0 and played.member != member) or (pitch != null and pitch.? != played.note)) continue;
+            var c = Channel{ .bend = played.bend, .pressure = played.pressure, .slide = played.slide };
+            setAxis(&c, axis, value);
+            played.bend = c.bend;
+            played.pressure = c.pressure;
+            played.slide = c.slide;
+        }
+        if (member == 0 and pitch == null) setAxis(&r.channels[lane], axis, value);
+        for (&r.slots) |*s| {
+            if (!s.voice.gate or s.channel != lane or (member != 0 and s.member != member)) continue;
+            if (pitch) |key_number| if (key_number != s.note) continue;
+            setAxis(&s.expr, axis, value);
+            r.update(s);
+        }
+    }
+    fn setAxis(c: *Channel, axis: Axis, value: f32) void {
+        switch (axis) {
+            .bend => c.bend = std.math.clamp(value, -48, 48),
+            .pressure => c.pressure = std.math.clamp(value, 0, 1),
+            .slide => c.slide = std.math.clamp(value, -1, 1),
+        }
     }
     pub fn key(r: *Rack, k: u8, velocity: f32) void {
         if (k <= 127) r.note(16, k, velocity);
@@ -272,6 +364,11 @@ pub const Rack = struct {
                             continue;
                         }
                         const pair = bank.process(idx, s.order, v, dry);
+                        if (r.stack_count != 0) {
+                            o.* = pair[0] * r.stack_gain;
+                            if (side) |x| x[at + j] += 0.45 * r.stack_gain * (pair[1] + pair[0] * s.pan);
+                            continue;
+                        }
                         o.* = pair[0];
                         if (side) |x| x[at + j] += 0.45 * pair[1];
                     }
@@ -374,4 +471,33 @@ test "MPE all sound off and panic clear tails without losing dual oscillator set
     try T.expectEqual(@as(f32, 0.7), r.slots[0].voice.layer.patch.balance);
     r.panic();
     for (&r.slots) |*s| try T.expectEqual(@as(f32, 7.4), s.voice.layer.patch.tune);
+}
+
+test "S5.5 legato stack returns to held notes with expression and respects the pedal" {
+    var r = try Rack.init(&testModel, null, 48000);
+    try T.expect(r.setStack(2, 6, 12, 0.8));
+    r.hostNote(0, 3, 57, 1);
+    r.express(0, 3, 57, .pressure, 0.6);
+    const age = r.slots[0].order;
+    r.hostNote(0, 4, 62, 0.75);
+    try T.expectEqual(age, r.slots[0].order);
+    for (&r.slots) |*s| try T.expect(s.voice.gate and s.note == 62);
+    try T.expectApproxEqAbs(@as(f32, -0.12), r.slots[0].voice.bend, 0.00001);
+    try T.expectApproxEqAbs(@as(f32, 0.12), r.slots[5].voice.bend, 0.00001);
+    r.hostNote(0, 4, 62, 0);
+    for (&r.slots) |*s| try T.expect(s.note == 57 and s.voice.pressure == 0.6);
+    r.midi(0xb0, 64, 127);
+    r.hostNote(0, 3, 57, 0);
+    try T.expect(r.slots[0].voice.gate);
+    r.midi(0xb0, 64, 0);
+    for (&r.slots) |*s| try T.expect(!s.voice.gate);
+    _ = r.setStack(1, 3, 8, 1);
+    r.key(55, 1);
+    const before = r.serial;
+    r.key(60, 1);
+    try T.expectEqual(before + 3, r.serial);
+    r.key(55, 0);
+    try T.expectEqual(60, r.slots[0].note);
+    r.key(60, 0);
+    try T.expect(!r.slots[0].voice.gate);
 }

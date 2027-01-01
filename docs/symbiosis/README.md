@@ -132,3 +132,23 @@ The [offline experiment and rack guide](C2.md) now cover transistor and diode pr
 ### 2027-01-01 · A3 Motion
 
 [Six-lane Morph automation](A3.md) uses the frozen A2 model for the lead and fixed timing and depth rules for the followers. The new room send is internal to Morph. The editor stages 30 points together with isolated preview and one-step undo. Compare the A2 and A3 projects using the same note and lead contours.
+
+### S5 Studio · spectral instrument pass
+
+[Instrument changes, source analysis and timing](S5.md) cover the 64-control Morph rack, eight new presets and local source editor. The new oscillator extension adds phase-aligned upper harmonics where pitch allows. The frozen neural field continues to supply the lower spectrum. Test the new patches with a controller and a full mix before judging release readiness.
+
+### S5.2 · Spectral Workstation
+
+[Native instrument and parameter map](S5.md#s52-spectral-workstation) covers the two drawable oscillator layers, four additional modulation routes and 140 settings. Use the Prismatic starter in Symbiosis to audition the new controls.
+
+### S5.3 · Color
+
+[Per-note spectral motion and nonlinear filter](S5.md#s53-color) adds 16 controls and six factory patches. The Symbiosis starter is `CL1/Open S5 Color.command`.
+
+### S5.4 · Vector pads
+
+[Engine survey and signal path](S5.md#s54-vector) covers the six native Symbiosis sources, extended envelope, vector mixer and probabilistic modulation. Start with `CL1/Open S5 Vector.command` in Symbiosis.
+
+### S5.5 · Stack and Tune
+
+[Mono priority, oscillator stack and independent tuning](S5.md#s55-stack-and-tune) adds two programmable sources and a stereo warmth stage. The Amber Current starter opens from `CL1/Open S5 Stack.command` in Symbiosis.

@@ -111,6 +111,10 @@ test {
     std.testing.refAllDecls(music);
     _ = music.gesture;
     _ = music.phrase;
+    _ = studio;
+    _ = workstation;
+    _ = synth_stack;
+    _ = pads;
     _ = music.ensemble;
     _ = music.room_send;
     _ = music.rev;
@@ -125,3 +129,7 @@ test {
 }
 
 pub const flagship = @import("music/flagship.zig");
+pub const studio = @import("music/studio.zig");
+pub const workstation = @import("music/workstation.zig");
+pub const synth_stack = @import("music/stack.zig");
+pub const pads = @import("music/pads.zig");

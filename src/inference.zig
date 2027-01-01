@@ -176,4 +176,8 @@ pub const Morph = struct {
 };
 
 pub const flagship = @import("music/flagship.zig");
+pub const studio = @import("music/studio.zig");
+pub const workstation = @import("music/workstation.zig");
+pub const synth_stack = @import("music/stack.zig");
+pub const pads = @import("music/pads.zig");
 pub const repeat = @import("music/repeat.zig");
