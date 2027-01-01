@@ -144,6 +144,22 @@ pub fn build(b: *std.Build) void {
     run_audio.addPassthruArgs();
     b.step("audio", "Transcribe to MIDI, or score separation baselines").dependOn(&run_audio.step);
 
+    // zig build music -- all DIR | pitch | voice | drums | kick | synth | ...
+    const music = b.addExecutable(.{
+        .name = "cl1_music",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/music.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "cl1", .module = fast }},
+        }),
+    });
+    const run_music = b.addRunArtifact(music);
+    run_music.addPassthruArgs();
+    b.step("music", "Prototype the music models: train, score, transcribe, split, play").dependOn(&run_music.step);
+    // The test step compiles it too.
+    test_step.dependOn(&music.step);
+
     // zig build bench -- always ReleaseFast, numbers are meaningless otherwise
     const bench_mod = b.addModule("cl1_fast", .{
         .root_source_file = b.path("src/root.zig"),

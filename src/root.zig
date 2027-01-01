@@ -43,6 +43,17 @@ pub const audio = struct {
     pub const stft = @import("audio/stft.zig");
     pub const stems = @import("audio/stems.zig");
 };
+/// The music model plan's models, their training and decoding.
+pub const music = struct {
+    pub const net = @import("music/net.zig");
+    pub const fixtures = @import("music/fixtures.zig");
+    pub const labels = @import("music/labels.zig");
+    pub const score = @import("music/score.zig");
+    pub const pitch = @import("music/pitch_model.zig");
+    pub const voice = @import("music/voice_model.zig");
+    pub const drums = @import("music/drum_model.zig");
+    pub const synth = @import("music/synth_model.zig");
+};
 pub const data = struct {
     pub const idx = @import("data/idx.zig");
     pub const cifar = @import("data/cifar.zig");
@@ -80,6 +91,7 @@ test {
     std.testing.refAllDecls(compile);
     std.testing.refAllDecls(data);
     std.testing.refAllDecls(audio);
+    std.testing.refAllDecls(music);
     std.testing.refAllDecls(research);
     _ = @import("golden.zig");
 }

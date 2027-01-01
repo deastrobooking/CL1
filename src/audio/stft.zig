@@ -102,10 +102,84 @@ pub fn Stft(comptime n: usize, comptime hop: usize) type {
                 }
             }
         }
+
+        /// The transpose of `forward` under the dot product of the stored
+        /// pairs: a spectrum gradient g becomes a signal gradient.
+        pub fn forwardVjp(p: *const Self, g: []const C, dx: []f32, work: *Work) void {
+            std.debug.assert(g.len == frames(dx.len) * bins);
+            @memset(dx, 0);
+            for (0..frames(dx.len)) |m| {
+                for (0..bins) |k| {
+                    const edge = k == 0 or k == n / 2;
+                    // The inverse below divides by n, and folds each interior
+                    // bin with its mirror, which counts it twice.
+                    const q: f32 = if (edge) n else n / 2;
+                    const v = g[m * bins + k];
+                    work[k] = .{ .r = v.r * q, .i = if (edge) 0 else v.i * q };
+                    if (!edge) work[n - k] = .{ .r = work[k].r, .i = -work[k].i };
+                }
+                p.fft(work, true);
+                for (work, p.analysis, 0..) |v, w, j| {
+                    const t = m * hop + j;
+                    if (t >= pad and t - pad < dx.len) dx[t - pad] += v.r * w;
+                }
+            }
+        }
+
+        /// The transpose of `inverse`: a signal gradient g becomes a
+        /// spectrum gradient.
+        pub fn inverseVjp(p: *const Self, g: []const f32, dz: []C, work: *Work) void {
+            std.debug.assert(dz.len == frames(g.len) * bins);
+            for (0..frames(g.len)) |m| {
+                for (work, p.dual, 0..) |*v, w, j| {
+                    const t = m * hop + j;
+                    v.* = .{ .r = if (t >= pad and t - pad < g.len) g[t - pad] * w else 0 };
+                }
+                p.fft(work, false);
+                for (0..bins) |k| {
+                    const edge = k == 0 or k == n / 2;
+                    const q: f32 = (if (edge) @as(f32, 1) else 2) / @as(f32, n);
+                    dz[m * bins + k] = .{ .r = work[k].r * q, .i = if (edge) 0 else work[k].i * q };
+                }
+            }
+        }
     };
 }
 
 const T = std.testing;
+
+test "both gradients are the transposes of their transforms" {
+    const S = Stft(16, 4);
+    const p = S.init();
+    var work: S.Work = undefined;
+    var prng = std.Random.DefaultPrng.init(8);
+    const r = prng.random();
+    for ([_]usize{ 1, 13, 40 }) |len| {
+        const count = S.frames(len) * S.bins;
+        const x = try T.allocator.alloc(f32, 2 * len);
+        defer T.allocator.free(x);
+        const z = try T.allocator.alloc(S.C, 2 * count);
+        defer T.allocator.free(z);
+        for (x[0..len]) |*v| v.* = r.float(f32) - 0.5;
+        // Arbitrary spectra, endpoint imaginary parts included.
+        for (z[0..count]) |*v| v.* = .{ .r = r.float(f32) - 0.5, .i = r.float(f32) - 0.5 };
+        p.forward(x[0..len], z[count..], &work);
+        p.forwardVjp(z[0..count], x[len..], &work);
+        var a: f64 = 0;
+        for (z[count..], z[0..count]) |u, v| a += @as(f64, u.r) * v.r + @as(f64, u.i) * v.i;
+        var b: f64 = 0;
+        for (x[0..len], x[len..]) |u, v| b += @as(f64, u) * v;
+        try T.expectApproxEqAbs(a, b, 1e-4);
+        // <inverse z, g> = <z, inverseVjp g>.
+        p.inverse(z[0..count], x[len..], &work);
+        p.inverseVjp(x[0..len], z[count..], &work);
+        var c: f64 = 0;
+        for (x[len..], x[0..len]) |u, v| c += @as(f64, u) * v;
+        var d: f64 = 0;
+        for (z[0..count], z[count..]) |u, v| d += @as(f64, u.r) * v.r + @as(f64, u.i) * v.i;
+        try T.expectApproxEqAbs(c, d, 1e-4);
+    }
+}
 
 test "a unit transform pair returns the signal, edges included" {
     const S = Stft(2048, 512);

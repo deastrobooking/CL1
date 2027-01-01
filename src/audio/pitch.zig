@@ -18,7 +18,7 @@ const max_lag: usize = @intFromFloat(@ceil(period(lowest)));
 /// enough that onsets stay within a couple of frames.
 const level_window = 4 * hop;
 
-fn period(midi: f64) f64 {
+pub fn period(midi: f64) f64 {
     return rate / (440 * std.math.pow(f64, 2, (midi - 69) / 12.0));
 }
 
@@ -52,35 +52,55 @@ fn dot(a: []const f32, b: []const f32) f64 {
     return total;
 }
 
-/// The frame centred on sample `centre` of 16 kHz audio.
-pub fn analyze(x: []const f32, centre: usize, o: Options) Frame {
-    var buf: [window]f32 = @splat(0);
+/// Correlation at every integer lag the range needs, and two beyond.
+pub const Lags = [max_lag + 2]f32;
+
+/// The normalized correlation of the window centred on `centre`, with its
+/// valid mean removed and zeros outside the audio. Lags below the shortest
+/// period searched are left zero. Returns the fraction of the window that
+/// lies inside the audio, and its samples in `window_out`.
+pub fn correlate(x: []const f32, centre: usize, r: *Lags, window_out: *[window]f32) f32 {
+    const buf = window_out;
+    @memset(buf, 0);
     // Valid positions of the window; the rest stays zero.
     const lo = (window / 2) -| centre;
-    const hi = @min(window, x.len + window / 2 -| centre);
+    const hi = @max(lo, @min(window, x.len + window / 2 -| centre));
     var mean: f64 = 0;
     for (lo..hi) |j| mean += x[centre + j - window / 2];
     if (hi > lo) mean /= @floatFromInt(hi - lo);
     for (lo..hi) |j| buf[j] = x[centre + j - window / 2] - @as(f32, @floatCast(mean));
 
-    var power: f64 = 0;
-    const from = centre -| level_window / 2;
-    const to = @min(x.len, centre + level_window / 2);
-    for (from..to) |i| power += @as(f64, x[i]) * x[i];
-    const level: f32 = @floatCast(@sqrt(power / level_window));
-    var out = Frame{ .pitch = 0, .confidence = 0, .level = level };
-    if (level < o.silence) return out;
-
     // energy[i] = sum of squares of the first i samples.
     var energy: [window + 1]f64 = undefined;
     energy[0] = 0;
     for (buf, 0..) |v, i| energy[i + 1] = energy[i] + @as(f64, v) * v;
-    var r: [max_lag + 2]f32 = undefined;
-    var best: f32 = 0;
+    @memset(r, 0);
     for (min_lag - 1..max_lag + 2) |d| {
         const den = @sqrt((energy[window] - energy[d]) * energy[window - d] + 1e-12);
         r[d] = @floatCast(dot(buf[d..], buf[0 .. window - d]) / den);
     }
+    return @as(f32, @floatFromInt(hi - lo)) / window;
+}
+
+/// RMS of the level window around `centre`.
+pub fn levelAt(x: []const f32, centre: usize) f32 {
+    var power: f64 = 0;
+    const from = centre -| level_window / 2;
+    const to = @min(x.len, centre + level_window / 2);
+    var i = from;
+    while (i < to) : (i += 1) power += @as(f64, x[i]) * x[i];
+    return @floatCast(@sqrt(power / level_window));
+}
+
+/// The frame centred on sample `centre` of 16 kHz audio.
+pub fn analyze(x: []const f32, centre: usize, o: Options) Frame {
+    const level = levelAt(x, centre);
+    var out = Frame{ .pitch = 0, .confidence = 0, .level = level };
+    if (level < o.silence) return out;
+    var r: Lags = undefined;
+    var buf: [window]f32 = undefined;
+    _ = correlate(x, centre, &r, &buf);
+    var best: f32 = 0;
     for (min_lag..max_lag + 1) |d| {
         if (r[d] >= r[d - 1] and r[d] > r[d + 1]) best = @max(best, r[d]);
     }

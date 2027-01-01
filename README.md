@@ -9,7 +9,7 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 234 tests: the engine, the guide modules, the int8 runtime and the applications
+tools/zig build test                          # 250 tests: the engine, the guide modules, the int8 runtime and the applications
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then int8 export and integer-only inference
@@ -141,6 +141,10 @@ The first stage of [the music model plan](docs/CL1_Music_Model_Plan.md), with no
 
 Both have only been run on synthesized audio. The note thresholds are untuned, and a slide comes out as several notes. Neither command replaces an existing file.
 
+## Music model prototypes
+
+`tools/zig build music -- all data/music` trains and scores all five models of the plan: Pitch and Voice (audio to MIDI), Drums and Kick (stem separation) and a neural synth controller. On synthesized fixtures only; see [docs/CL1_Music_Prototype.md](docs/CL1_Music_Prototype.md) for commands, results and what is not built.
+
 ## Layout
 
 | Path | Contents | Status |
@@ -153,6 +157,7 @@ Both have only been run on synthesized audio. The note thresholds are untuned, a
 | [src/train/](src/train/) | Parameter groups, schedules, clipping, accumulation, checkpoints | Tested byte for byte against guide 07 |
 | [src/data/](src/data/) | Checked IDX (MNIST) and CIFAR-10 readers, augmentation; seekable batch sampler | Tested |
 | [src/audio/](src/audio/) | WAV files, sample clock, MIDI writer, resampler, correlation pitch tracker, note rules, STFT, stem manifest and oracle mask | Tested on synthesized audio |
+| [src/music/](src/music/) | The five music models: training, decoding, metrics, synthesized fixtures, label loaders | Tested on synthesized audio |
 | [src/quant/](src/quant/) | Round-half-even quantizer, fake-quant, per-channel scales, calibrator, fixed-point rescale, int8 product, Q-format fixed point, int8 blob exporter | Tested; quantizer and int8 product equal NumPy exactly |
 | [src/runtime/](src/runtime/) | Integer-only MLP inference from a checked blob, C interface, bare-metal build | Tested on the host, with damaged blobs; cross-compiled, not run on hardware |
 | [src/golden.zig](src/golden.zig) | Engine against NumPy reference outputs | Tested |

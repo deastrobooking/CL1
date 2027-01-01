@@ -17,7 +17,22 @@ const lanes = 8;
 pub const Error = error{ Shape, Overflow };
 
 /// The same stride, padding and dilation on both spatial axes.
-pub const ConvOptions = struct { stride: usize = 1, padding: usize = 0, dilation: usize = 1 };
+/// `padding` and `dilation` apply to both axes unless the width is given its
+/// own, as a temporal kernel of width one needs.
+pub const ConvOptions = struct {
+    stride: usize = 1,
+    padding: usize = 0,
+    dilation: usize = 1,
+    padding_w: ?usize = null,
+    dilation_w: ?usize = null,
+
+    pub fn padW(o: ConvOptions) usize {
+        return o.padding_w orelse o.padding;
+    }
+    pub fn dilW(o: ConvOptions) usize {
+        return o.dilation_w orelse o.dilation;
+    }
+};
 
 pub const PoolKind = enum { max, average };
 /// Square windows over valid positions only: there is no pooling padding.
@@ -56,7 +71,7 @@ pub const Conv = struct {
             .kw = k.d[1],
             .co = k.d[3],
             .oh = try outputSize(x.d[1], k.d[0], o.stride, o.padding, o.dilation),
-            .ow = try outputSize(x.d[2], k.d[1], o.stride, o.padding, o.dilation),
+            .ow = try outputSize(x.d[2], k.d[1], o.stride, o.padW(), o.dilW()),
             .o = o,
         };
     }
@@ -92,16 +107,18 @@ fn convBlock(comptime fused: bool, comptime L: usize, f: usize, c: Conv, x: []co
     const s = c.o.stride;
     const p = c.o.padding;
     const d = c.o.dilation;
+    const pw = c.o.padW();
+    const dw_ = c.o.dilW();
     for (0..c.n) |sample| {
         for (0..c.oh) |i| {
             const rows = inside(i * s, d, p, c.h, c.kh);
             for (0..c.ow) |j| {
-                const cols = inside(j * s, d, p, c.w, c.kw);
+                const cols = inside(j * s, dw_, pw, c.w, c.kw);
                 var acc: V = @splat(0);
                 for (rows.lo..rows.hi) |r| {
                     const ih = i * s + r * d - p;
                     for (cols.lo..cols.hi) |q| {
-                        const iw = j * s + q * d - p;
+                        const iw = j * s + q * dw_ - pw;
                         const pixel = x[((sample * c.h + ih) * c.w + iw) * c.ci ..][0..c.ci];
                         const taps = w[(r * c.kw + q) * c.ci * c.co + f ..];
                         for (pixel, 0..) |v, channel| {
@@ -129,18 +146,20 @@ fn weightBlock(comptime fused: bool, comptime L: usize, f: usize, c: Conv, x: []
     const s = c.o.stride;
     const p = c.o.padding;
     const d = c.o.dilation;
+    const pw = c.o.padW();
+    const dw_ = c.o.dilW();
     for (0..c.n) |sample| {
         for (0..c.kh) |r| {
             const rows = inside(r * d, s, p, c.h, c.oh);
             for (0..c.kw) |q| {
-                const cols = inside(q * d, s, p, c.w, c.ow);
+                const cols = inside(q * dw_, s, pw, c.w, c.ow);
                 for (0..c.ci) |channel| {
                     const at = ((r * c.kw + q) * c.ci + channel) * c.co + f;
                     var acc: V = dw[at..][0..L].*;
                     for (rows.lo..rows.hi) |i| {
                         const ih = i * s + r * d - p;
                         for (cols.lo..cols.hi) |j| {
-                            const iw = j * s + q * d - p;
+                            const iw = j * s + q * dw_ - pw;
                             const v = x[((sample * c.h + ih) * c.w + iw) * c.ci + channel];
                             const gv: V = g[((sample * c.oh + i) * c.ow + j) * c.co + f ..][0..L].*;
                             acc = mulAdd(fused, V, @splat(v), gv, acc);
@@ -159,16 +178,18 @@ pub fn convInputPull(comptime fused: bool, c: Conv, g: []const f32, w: []const f
     const s = c.o.stride;
     const p = c.o.padding;
     const d = c.o.dilation;
+    const pw = c.o.padW();
+    const dw_ = c.o.dilW();
     for (0..c.n) |sample| {
         for (0..c.oh) |i| {
             const rows = inside(i * s, d, p, c.h, c.kh);
             for (0..c.ow) |j| {
-                const cols = inside(j * s, d, p, c.w, c.kw);
+                const cols = inside(j * s, dw_, pw, c.w, c.kw);
                 const gv = g[((sample * c.oh + i) * c.ow + j) * c.co ..][0..c.co];
                 for (rows.lo..rows.hi) |r| {
                     const ih = i * s + r * d - p;
                     for (cols.lo..cols.hi) |q| {
-                        const iw = j * s + q * d - p;
+                        const iw = j * s + q * dw_ - pw;
                         const pixel = dx[((sample * c.h + ih) * c.w + iw) * c.ci ..][0..c.ci];
                         for (pixel, 0..) |*out, channel| {
                             const k = w[((r * c.kw + q) * c.ci + channel) * c.co ..][0..c.co];
@@ -218,6 +239,8 @@ fn gatherRows(a: Copy, lo: usize, hi: usize) void {
     const s = c.o.stride;
     const d = c.o.dilation;
     const pad = c.o.padding;
+    const pad_w = c.o.padW();
+    const d_w = c.o.dilW();
     var at = lo * c.kh * c.kw * c.ci;
     for (lo..hi) |row| {
         const sample = a.first + row / (c.oh * c.ow);
@@ -226,10 +249,10 @@ fn gatherRows(a: Copy, lo: usize, hi: usize) void {
         for (0..c.kh) |r| {
             const ih = i * s + r * d;
             for (0..c.kw) |q| {
-                const iw = j * s + q * d;
+                const iw = j * s + q * d_w;
                 const to = a.to[at..][0..c.ci];
-                if (ih >= pad and ih - pad < c.h and iw >= pad and iw - pad < c.w) {
-                    @memcpy(to, a.from[((sample * c.h + ih - pad) * c.w + iw - pad) * c.ci ..][0..c.ci]);
+                if (ih >= pad and ih - pad < c.h and iw >= pad_w and iw - pad_w < c.w) {
+                    @memcpy(to, a.from[((sample * c.h + ih - pad) * c.w + iw - pad_w) * c.ci ..][0..c.ci]);
                 } else @memset(to, 0);
                 at += c.ci;
             }
@@ -250,6 +273,8 @@ fn scatterRows(a: Copy, lo: usize, hi: usize) void {
     const s = c.o.stride;
     const d = c.o.dilation;
     const pad = c.o.padding;
+    const pad_w = c.o.padW();
+    const d_w = c.o.dilW();
     const k = c.kh * c.kw * c.ci;
     for (lo..hi) |unit| {
         const image = unit / c.h;
@@ -265,9 +290,9 @@ fn scatterRows(a: Copy, lo: usize, hi: usize) void {
             for (0..c.ow) |j| {
                 const patch = a.from[((image * c.oh + i) * c.ow + j) * k + r * c.kw * c.ci ..][0 .. c.kw * c.ci];
                 for (0..c.kw) |q| {
-                    const iw = j * s + q * d;
-                    if (iw < pad or iw - pad >= c.w) continue;
-                    for (pixels[(iw - pad) * c.ci ..][0..c.ci], patch[q * c.ci ..][0..c.ci]) |*o, v| o.* += v;
+                    const iw = j * s + q * d_w;
+                    if (iw < pad_w or iw - pad_w >= c.w) continue;
+                    for (pixels[(iw - pad_w) * c.ci ..][0..c.ci], patch[q * c.ci ..][0..c.ci]) |*o, v| o.* += v;
                 }
             }
         }
@@ -465,6 +490,8 @@ pub const ConvPool = struct {
     /// Null unless the channel count and the output grid fit the tiles.
     pub fn init(c: Conv) ?ConvPool {
         if (c.co % lanes != 0 or c.oh % 2 != 0 or c.ow % 4 != 0) return null;
+        // The tiled kernel takes one padding and dilation for both axes.
+        if (c.o.padW() != c.o.padding or c.o.dilW() != c.o.dilation) return null;
         return .{ .c = c };
     }
 
@@ -884,6 +911,41 @@ test "scatter adds each pixel's terms in patch order" {
     };
     scatter(null, c, 0, c.n, col, &got);
     try T.expectEqualSlices(f32, &want, &got);
+}
+
+test "width padding and dilation can differ: a temporal kernel keeps its length" {
+    // [batch 2, time 11, width 1, channels 9], kernel 3x1, dilation 4 in time.
+    const o = ConvOptions{ .padding = 4, .dilation = 4, .padding_w = 0, .dilation_w = 1 };
+    const c = try Conv.init(dims(&.{ 2, 11, 1, 9 }), dims(&.{ 3, 1, 9, 5 }), o);
+    try T.expectEqual([4]usize{ 2, 11, 1, 5 }, c.shape());
+    var x: [2 * 11 * 9]f32 = undefined;
+    var w: [3 * 9 * 5]f32 = undefined;
+    var g: [2 * 11 * 5]f32 = undefined;
+    pattern(&x, 5, 13, 0.0625);
+    pattern(&w, 3, 11, 0.125);
+    pattern(&g, 1, 7, 0.125);
+    var direct: [g.len]f32 = undefined;
+    var matrix: [g.len]f32 = undefined;
+    conv(true, c, &x, &w, &direct);
+    try convMatrix(T.allocator, null, c, &x, &w, &matrix);
+    try T.expectEqualSlices(f32, &direct, &matrix);
+    for (0..11) |t| {
+        var want: f32 = 0;
+        for (0..3) |r| {
+            if (t + r * 4 < 4 or t + r * 4 - 4 >= 11) continue;
+            for (0..9) |ch| want += x[(t + r * 4 - 4) * 9 + ch] * w[(r * 9 + ch) * 5];
+        }
+        try T.expectApproxEqAbs(want, direct[t * 5], 1e-5);
+    }
+    var dx: [2 * x.len]f32 = @splat(0);
+    var dk: [2 * w.len]f32 = @splat(0);
+    convInputPull(true, c, &g, &w, dx[0..x.len]);
+    convWeightPull(true, c, &x, &g, dk[0..w.len]);
+    try convMatrixPull(T.allocator, null, c, &x, &w, &g, dx[x.len..], dk[w.len..]);
+    try T.expectEqualSlices(f32, dx[0..x.len], dx[x.len..]);
+    try T.expectEqualSlices(f32, dk[0..w.len], dk[w.len..]);
+    try T.expectApproxEqRel(dot(&g, &direct), dot(&x, dx[0..x.len]), 1e-6);
+    try T.expect(ConvPool.init(try Conv.init(dims(&.{ 1, 4, 8, 1 }), dims(&.{ 3, 1, 1, 8 }), .{ .padding = 1, .padding_w = 0 })) == null);
 }
 
 test "the matrix route equals the direct kernels, across product chunks" {
