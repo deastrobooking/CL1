@@ -6,6 +6,11 @@
 //!   zig build music -- drums DIR [--session DIR]... [--mix-fixtures]
 //!   zig build music -- kick DIR
 //!   zig build music -- synth DIR
+//!   zig build music -- synth4 DIR
+//!   zig build music -- morph-probe DIR
+//!   zig build music -- motion-probe DIR
+//!   zig build music -- poly-probe DIR
+//!   zig build music -- duo-probe DIR
 //!   zig build music -- midi DIR in.wav out.mid [--voice] [--refine] [--bpm N]
 //!   zig build music -- split DIR mix.wav OUTDIR [--kick]
 //!   zig build music -- play DIR out.wav
@@ -562,11 +567,12 @@ fn split(c: *Context, in: []const u8, out_path: []const u8, kick: bool) !void {
 // ---------------------------------------------------------------- Main
 
 const usage =
-    \\usage: all|pitch|voice|drums|kick|synth DIR [--scale N] [--take ...] [--session DIR] [--mix-fixtures]
+    \\usage: all|pitch|voice|drums|kick|synth|synth2|patch-fixture|synth3|synth4 DIR [--scale N] [--take ...] [--session DIR] [--mix-fixtures]
     \\       midi DIR in.wav out.mid [--voice] [--refine] [--bpm N]
     \\       split DIR mix.wav OUTDIR [--kick]
     \\       score-pitch DIR
     \\       play DIR out.wav
+    \\       morph-probe|motion-probe|poly-probe|duo-probe DIR
     \\
 ;
 
@@ -656,6 +662,23 @@ pub fn main(init: std.process.Init) !void {
         try trainSynth(&c);
         ran = true;
     }
+    if (std.mem.eql(u8, command, "synth2")) {
+        try trainS2(&c);
+        ran = true;
+    }
+    if (std.mem.eql(u8, command, "patch-fixture")) return music.synth.instrument.fixture(gpa, io, dir);
+    if (std.mem.eql(u8, command, "synth3")) {
+        try trainS3(&c);
+        ran = true;
+    }
+    if (std.mem.eql(u8, command, "synth4")) {
+        try trainS4(&c);
+        ran = true;
+    }
+    if (std.mem.eql(u8, command, "duo-probe")) return probeDuo(&c);
+    if (std.mem.eql(u8, command, "poly-probe")) return probePoly(&c);
+    if (std.mem.eql(u8, command, "motion-probe")) return probeMotion(&c);
+    if (std.mem.eql(u8, command, "morph-probe")) return probeMorph(&c);
     if (ran) {
         const name = if (all) "scorecard.txt" else try std.fmt.allocPrint(init.arena.allocator(), "scorecard-{s}.txt", .{command});
         try dir.writeFile(io, .{ .sub_path = name, .data = c.log.items });
@@ -673,4 +696,234 @@ pub fn main(init: std.process.Init) !void {
         std.debug.print(usage, .{});
         return error.BadArgument;
     }
+}
+
+fn trainS2(c: *Context) !void {
+    const synth = music.synth;
+    const s2 = synth.temporal;
+    var base = try c.weights("synth.cl1m", synth.architecture);
+    defer base.deinit();
+    if (base.pending.len != 2466) return error.Architecture;
+    const controller = try synth.Controller.init(c.gpa, &base);
+    var w = music.net.Weights.init(c.gpa, 405);
+    defer w.deinit();
+    const steps = c.steps(3000);
+    const start = c.now();
+    try s2.fit(c.gpa, &w, &controller, steps, c.team);
+    try w.save(c.io, c.dir, "synth2.cl1m", s2.architecture);
+    try c.say("S2, 2466 frozen + {d} learned parameters, {d} steps, {d:.1}s", .{ w.count(), steps, c.since(start) });
+    var loaded = try c.weights("synth2.cl1m", s2.architecture);
+    defer loaded.deinit();
+    const m = try s2.Model.decode(&loaded);
+    for (s2.score(&m)) |row| try c.say("{s} sequence log RMS, S1 {d:.5}, S2 {d:.5}, S2 reset each step {d:.5}", .{ row.name, row.s1, row.s2, row.reset });
+    for ([_]usize{ 1, 4, 8 }) |n| {
+        const t = try synth.timeModel(c.io, c.gpa, &m.base, &m, n, 20000);
+        try c.say("{d} voices, 64 frames, p99.9 {d:.1} us, worst {d:.1} us, budget {d:.1} us", .{ n, t.p999_us, t.worst_us, t.budget_us });
+    }
+}
+
+fn trainS3(c: *Context) !void {
+    const s3 = music.synth.instrument;
+    var data = try s3.Dataset.load(c.gpa, c.io, c.dir);
+    defer data.deinit(c.gpa);
+    var w = music.net.Weights.init(c.gpa, 406);
+    defer w.deinit();
+    const steps = c.steps(4000);
+    try s3.fit(c.gpa, &w, data, steps, c.team);
+    try w.save(c.io, c.dir, "synth3.cl1m", s3.architecture);
+    var loaded = try c.weights("synth3.cl1m", s3.architecture);
+    defer loaded.deinit();
+    const m = try music.synth.Controller.init(c.gpa, &loaded);
+    try c.say("S3 {d} weights, {d} steps, {d} training frames", .{ w.count(), steps, data.train.items.len });
+    for ([_]bool{ true, false }) |known| {
+        const r = try s3.score(c.gpa, data, &m, known);
+        if (r.notes == 0) continue;
+        try c.say("{d} held-out notes with {s} velocity, absolute amplitude RMSE, lookup {d:.7}, controller {d:.7}, reanalyzed playback {d:.7}", .{ r.notes, if (known) "seen" else "unseen", r.lookup, r.controller, r.playback });
+    }
+}
+
+fn trainS4(c: *Context) !void {
+    const m = music.morph;
+    var w = music.net.Weights.init(c.gpa, 407);
+    defer w.deinit();
+    const steps = c.steps(6000);
+    const start = c.now();
+    try music.morph_train.fit(c.gpa, &w, steps, c.team);
+    try w.save(c.io, c.dir, "synth4.cl1m", m.architecture);
+    var loaded = try c.weights("synth4.cl1m", m.architecture);
+    defer loaded.deinit();
+    const model = try m.Model.decode(loaded.pending);
+    try c.say("S4, {d} parameters, {d} steps, {d:.2}s", .{ w.count(), steps, c.since(start) });
+    const scores = music.morph_train.score(&model);
+    const names = [_][]const u8{ "VA", "WT", "FM", "VA+WT", "VA+FM", "WT+FM", "triple", "interior", "linear oracle vs hybrid target" };
+    for (names, scores.snr) |name, value| try c.say("{s} signed Fourier SNR {d:.2} dB", .{ name, value });
+    try c.say("Largest L2 step over 4096 color increments {d:.6}", .{scores.worst_step});
+}
+
+// One constant A3 test tone. Only the oscillator controls move.
+fn probeMorph(c: *Context) !void {
+    const m = music.morph;
+    var loaded = try c.weights("synth4.cl1m", m.architecture);
+    defer loaded.deinit();
+    if (loaded.extra.len != 0) return error.Architecture;
+    const model = try m.Model.decode(loaded.pending);
+    const rate = 48000;
+    const segment = 2 * rate;
+    const anchors = [_][4]f32{
+        .{ 1, 0, 0, 0.25 },             .{ 0, 1, 0, 0.70 },             .{ 0, 0, 1, 0.52 }, .{ 1, 0, 0, 0.8 },
+        .{ 0.333, 0.333, 0.334, 0.25 }, .{ 0.333, 0.333, 0.334, 0.95 },
+    };
+    const stop = (anchors.len - 1) * segment;
+    const data = try c.gpa.alloc(f32, stop + rate / 4);
+    defer c.gpa.free(data);
+    var v = try m.Voice.init(&model, rate, 0);
+    v.apply(.{ .at = 0, .kind = .{ .on = .{ .pitch = 57, .velocity = 0.7 } } });
+    var none: []const m.Event = &.{};
+    var j: usize = 0;
+    while (j < stop) : (j += m.period) {
+        const i = j / segment;
+        const t = @as(f32, @floatFromInt(j % segment)) / segment;
+        const u = t * t * (3 - 2 * t);
+        var p: [4]f32 = undefined;
+        for (&p, anchors[i], anchors[i + 1]) |*o, x, y| o.* = x + (y - x) * u;
+        v.apply(.{ .at = j, .kind = .{ .patch = .{ .analog = p[0], .table = p[1], .fm = p[2], .color = p[3] } } });
+        v.render(data[j..][0..m.period], &none);
+    }
+    v.apply(.{ .at = stop, .kind = .off });
+    v.render(data[stop..], &none);
+    for (data) |x| if (!std.math.isFinite(x) or @abs(x) > 0.66) return error.BadRender;
+    try wav.save(c.gpa, c.io, c.dir, "S4-sweep.wav", .{ .rate = rate, .channels = 1, .data = data });
+}
+
+// Compare the same sustained A3 through four two-second path cycles.
+fn probeMotion(c: *Context) !void {
+    const m = music.morph;
+    var loaded = try c.weights("synth4.cl1m", m.architecture);
+    defer loaded.deinit();
+    if (loaded.extra.len != 0) return error.Architecture;
+    const model = try m.Model.decode(loaded.pending);
+    var path = music.motion.Path{};
+    for ([_]music.motion.Point{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }) |point| try path.append(point);
+    const rate = 48000;
+    const cycle = 2 * rate;
+    const stop = 4 * cycle;
+    const data = try c.gpa.alloc(f32, stop + rate / 4);
+    defer c.gpa.free(data);
+    var voice = try m.Voice.init(&model, rate, 0);
+    var tr = music.motion.Transport{};
+    try tr.tempo(120, 4);
+    voice.apply(.{ .at = 0, .kind = .{ .on = .{ .pitch = 57, .velocity = 0.7 } } });
+    var none: []const m.Event = &.{};
+    var at: usize = 0;
+    while (at < stop) {
+        const section = at / cycle;
+        const len = @min(tr.available(), stop - at);
+        const point = path.at(tr.cycles, if (section == 3) .bounce else .loop, section == 1);
+        _ = tr.tick(len, rate);
+        voice.apply(.{ .at = at, .kind = .{ .patch = .{
+            .analog = point[0],
+            .table = point[1],
+            .fm = point[2],
+            .brightness = 0.46,
+            .resonance = if (section == 0) 0 else 0.9,
+            .fm_mix = if (section >= 2) 0.47 else 0,
+            .fm_ratio = if (section == 3) 5 else 3,
+            .fm_index = 3.4,
+        } } });
+        voice.render(data[at..][0..len], &none);
+        at += len;
+    }
+    voice.apply(.{ .at = stop, .kind = .off });
+    voice.render(data[stop..], &none);
+    for (data) |x| if (!std.math.isFinite(x) or @abs(x) > 0.66) return error.BadRender;
+    try wav.save(c.gpa, c.io, c.dir, "S4.1-motion.wav", .{ .rate = rate, .channels = 1, .data = data });
+}
+
+// A sustained four-note voicing comparing locked motion, spread, then MPE.
+fn probePoly(c: *Context) !void {
+    const m = music.morph;
+    var loaded = try c.weights("synth4.cl1m", m.architecture);
+    defer loaded.deinit();
+    if (loaded.extra.len != 0) return error.Architecture;
+    const model = try m.Model.decode(loaded.pending);
+    const cache = try c.gpa.create(m.Cache);
+    defer c.gpa.destroy(cache);
+    cache.build(&model);
+    const sr = 48000;
+    var rack = try music.poly.Rack.init(&model, cache, sr);
+    for ([_]music.motion.Point{ .{ 1, 0, 0 }, .{ 0, 1, 0 }, .{ 0, 0, 1 } }) |pt| try rack.path.append(pt);
+    rack.patch(.{ .color = 0.42, .brightness = 0.8, .resonance = 0.23 });
+    rack.expression(false, 0);
+    try rack.play(.loop, false, 120, 4, true);
+    const pitches = [_]u8{ 48, 55, 63, 70 };
+    for (pitches, 0..) |note, i| rack.midi(@intCast(145 + i), note, @intCast(64 + i * 17));
+    const stop = sr * 8;
+    const data = try c.gpa.alloc(f32, stop + sr / 4);
+    defer c.gpa.free(data);
+    var j: usize = 0;
+    while (j < stop) : (j += 64) {
+        if (j == sr * 2) rack.expression(true, 0.85);
+        if (j >= sr * 4) {
+            const t = @as(f64, @floatFromInt(j - sr * 4)) / sr;
+            const u = 0.5 - 0.5 * @cos(t * std.math.pi);
+            const wheel: u16 = @intFromFloat(8192 + 341 * u);
+            rack.midi(0xe4, @intCast(wheel & 127), @intCast(wheel >> 7));
+            rack.midi(0xd2, @intFromFloat(127 * u), 0);
+            rack.midi(0xb3, 74, @intFromFloat(64 + 63 * @sin(t * std.math.pi)));
+        }
+        rack.render(data[j..][0..64]);
+    }
+    for (pitches, 0..) |note, i| rack.midi(@intCast(129 + i), note, 0);
+    rack.render(data[stop..]);
+    for (data) |v| if (!std.math.isFinite(v) or @abs(v) >= 0.98) return error.BadRender;
+    try wav.save(c.gpa, c.io, c.dir, "S4.2-expression.wav", .{ .rate = sr, .channels = 1, .data = data });
+}
+
+// Four isolated A3 comparisons with the same pitch, velocity and duration.
+fn probeDuo(c: *Context) !void {
+    const m = music.morph;
+    var loaded = try c.weights("synth4.cl1m", m.architecture);
+    defer loaded.deinit();
+    if (loaded.extra.len != 0) return error.Architecture;
+    const model = try m.Model.decode(loaded.pending);
+    const cache = try c.gpa.create(m.Cache);
+    defer c.gpa.destroy(cache);
+    cache.build(&model);
+    const fx = try c.gpa.create(music.space.Space);
+    defer c.gpa.destroy(fx);
+    fx.* = .{};
+    const sr = 48000;
+    const duration = 3 * sr;
+    const examples = [_]struct { a: m.Patch, b: m.duo.Patch, width: f32, echo: f32 }{
+        .{ .a = .{ .analog = 0.4, .table = 0.45, .fm = 0.15, .color = 0.32, .interaction = 0.93, .brightness = 0.78 }, .b = .{ .b = .{ .analog = 0, .table = 0.92, .fm = 0.08, .color = 0.65 }, .balance = 0.43, .tune = 0.09, .orbit = 0.78, .speed = 0.17, .attack = 0.08, .decay = 0.72, .sustain = 0.78, .release = 0.86 }, .width = 0.62, .echo = 0.23 },
+        .{ .a = .{ .analog = 0.76, .table = 0.15, .fm = 0.09, .color = 0.58, .interaction = 0.85, .brightness = 0.92 }, .b = .{ .b = .{ .analog = 0.69, .table = 0.31, .color = 0.74 }, .balance = 0.76, .tune = 16.35, .sync = true, .orbit = 0.57, .speed = 0.66, .fold = 0.2, .attack = 0.007, .decay = 0.46, .sustain = 0.56, .release = 0.21 }, .width = 0.18, .echo = 0.21 },
+        .{ .a = .{ .analog = 0.68, .table = 0.22, .fm = 0.1, .color = 0.34, .interaction = 0.88, .brightness = 0.79 }, .b = .{ .b = .{ .analog = 0.58, .table = 0.42, .color = 0.45 }, .balance = 0.18, .tune = -12, .speed = 0.83, .pulse = 0.76, .width = 0.46, .pwm = 0.79, .attack = 0.01, .decay = 0.3, .sustain = 0.7, .release = 0.44 }, .width = 0.64, .echo = 0.25 },
+        .{ .a = .{ .analog = 0.08, .table = 0.7, .fm = 0.22, .color = 0.56, .interaction = 0.84, .brightness = 0.9 }, .b = .{ .b = .{ .analog = 0, .table = 0.76, .fm = 0.24, .color = 0.28 }, .balance = 0.2, .tune = 12.04, .orbit = 0.21, .speed = 0.34, .metal = 0.64, .ratio = 1.414, .index = 2.7, .attack = 0.003, .decay = 1.65, .sustain = 0.08, .release = 1.35 }, .width = 0.15, .echo = 0.3 },
+    };
+    const data = try c.gpa.alloc(f32, 2 * duration * examples.len);
+    defer c.gpa.free(data);
+    var left: [128]f32 = undefined;
+    var right: [128]f32 = undefined;
+    for (examples, 0..) |e, i| {
+        var rack = try music.poly.Rack.init(&model, cache, sr);
+        rack.patch(e.a);
+        rack.layer(e.b);
+        rack.key(57, 0.85);
+        fx.reset();
+        fx.set(e.width, e.echo);
+        var j: usize = 0;
+        while (j < duration) : (j += 128) {
+            if (j == sr * 2) rack.key(57, 0);
+            rack.render(&left);
+            fx.process(&left, &right, sr, 120);
+            for (left, right, 0..) |l, r, k| {
+                const a = 2 * (i * duration + j + k);
+                const fade = @min(1, @as(f32, @floatFromInt(duration - 1 - j - k)) / 2400);
+                data[a] = l * fade;
+                data[a + 1] = r * fade;
+            }
+        }
+    }
+    for (data) |x| if (!std.math.isFinite(x) or @abs(x) >= 0.98) return error.BadRender;
+    try wav.save(c.gpa, c.io, c.dir, "S4.3-stereo.wav", .{ .rate = sr, .channels = 2, .data = data });
 }

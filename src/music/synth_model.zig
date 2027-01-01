@@ -3,6 +3,8 @@
 //! samples, driving a native oscillator bank. Nothing in the render path
 //! allocates, locks or blocks.
 const std = @import("std");
+pub const instrument = @import("synth_instrument.zig");
+pub const temporal = @import("synth_temporal.zig");
 const net = @import("net.zig");
 const gemm = @import("../ops/gemm.zig");
 
@@ -70,9 +72,9 @@ pub fn sample(r: std.Random) Controls {
     };
 }
 
-const Shape = struct { batch: usize, training: bool };
+pub const Shape = struct { batch: usize, training: bool };
 
-fn build(s: Shape, g: *net.Graph) anyerror!?net.ValueId {
+pub fn build(s: Shape, g: *net.Graph) anyerror!?net.ValueId {
     const t = g.tape;
     const x = try g.input(&.{ s.batch, inputs });
     var h = try t.tanh(try g.dense(x, inputs, hidden, .{ .he = inputs }));
@@ -247,6 +249,9 @@ pub const Event = struct {
 /// samples, so how a host cuts its blocks changes nothing.
 pub const Voice = struct {
     controller: *const Controller,
+    residual: ?*const temporal.Model = null,
+    sampled_patch: bool = false,
+    history: temporal.State = .{},
     controls: Controls = .{ .gate = 0, .velocity = 0 },
     clock: u64 = 0,
     /// Samples until the next regular control update.
@@ -273,7 +278,14 @@ pub const Voice = struct {
     fn update(v: *Voice) void {
         v.controls.since_on = @as(f32, @floatFromInt(v.clock - v.on_at)) / sample_rate;
         v.controls.since_off = if (v.controls.gate > 0) 0 else @as(f32, @floatFromInt(v.clock - v.off_at)) / sample_rate;
-        const y = v.controller.eval(v.controls);
+        var y = v.controller.eval(if (v.sampled_patch) instrument.condition(v.controls) else v.controls);
+        if (v.sampled_patch) {
+            // Stay inside the decoded amplitude range on extrapolated notes.
+            for (&y) |*value| value.* = @min(value.*, 0);
+        }
+        if (v.residual) |model| {
+            for (&y, v.history.step(model, v.controls.encode())) |*o, d| o.* += d;
+        }
         for (&v.slopes, v.amplitudes, y[0..harmonics], 1..) |*s, now, log, h| {
             // Partials fade out before they reach Nyquist.
             const f = v.frequency * @as(f32, @floatFromInt(h));
@@ -304,8 +316,8 @@ pub const Voice = struct {
             .timbre => |x| v.controls.timbre = x,
             .wheel => |x| v.controls.wheel = x,
         }
-        // The network answers an event at once, not at the next tick.
-        v.update();
+        // Coalesce simultaneous events before advancing the history.
+        v.countdown = 0;
     }
 
     fn tick(v: *Voice) f32 {
@@ -318,7 +330,15 @@ pub const Voice = struct {
             v.level += v.level_slope;
             v.ramp -= 1;
         }
-        v.envelope = if (v.controls.gate > 0) @min(1, v.envelope + attack_step) else @max(0, v.envelope - release_step);
+        if (v.sampled_patch and v.controls.gate == 0) {
+            // S3 learns the release itself. Fade only the final 20 ms.
+            const left = instrument.tail -| (v.clock - v.off_at);
+            v.envelope = @min(v.envelope, @as(f32, @floatFromInt(left)) / 960);
+        } else v.envelope = if (v.controls.gate > 0) @min(1, v.envelope + attack_step) else @max(0, v.envelope - release_step);
+        if (v.envelope == 0 and (v.residual != null or v.sampled_patch)) {
+            v.* = .{ .controller = v.controller, .sampled_patch = v.sampled_patch, .residual = v.residual, .clock = v.clock, .controls = v.controls };
+            return 0;
+        }
         v.phase += v.frequency / sample_rate;
         v.phase -= @floor(v.phase);
         // sin(h x) from the two before it: one sine and cosine per sample.
@@ -361,12 +381,16 @@ pub const Timing = struct { p999_us: f64, worst_us: f64, budget_us: f64 };
 /// Renders 64-sample blocks of `count` held voices and times each. This is a
 /// loop on a normal thread: it measures render cost, not callback safety.
 pub fn timing(io: std.Io, gpa: A, c: *const Controller, count: usize, blocks: usize) !Timing {
+    return timeModel(io, gpa, c, null, count, blocks);
+}
+
+pub fn timeModel(io: std.Io, gpa: A, c: *const Controller, model: ?*const temporal.Model, count: usize, blocks: usize) !Timing {
     var voices: [8]Voice = undefined;
     if (count == 0 or count > voices.len or blocks == 0) return error.Size;
     const times = try gpa.alloc(u64, blocks);
     defer gpa.free(times);
     for (voices[0..count], 0..) |*v, i| {
-        v.* = .{ .controller = c };
+        v.* = .{ .controller = c, .residual = model };
         var on: []const Event = &.{.{ .at = 0, .kind = .{ .on = .{ .pitch = @floatFromInt(36 + 5 * i), .velocity = 0.8 } } }};
         var warm: [64]f32 = undefined;
         v.render(&warm, &on);

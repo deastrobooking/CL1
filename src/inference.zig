@@ -89,3 +89,81 @@ pub fn separate(a: A, stereo: []const f32, rate: u32, model: []const u8) !Pair {
     try check(rest);
     return .{ .target = print.data, .rest = rest };
 }
+
+const synth = @import("music/synth_model.zig");
+pub const SynthEvent = synth.Event;
+
+/// Prepare once on a worker. Keep the instrument at a stable address until
+/// all its voices are retired. The original checkpoint bytes may be freed.
+pub const Synth = struct {
+    model: synth.temporal.Model,
+
+    pub fn init(a: A, bytes: []const u8, rate: u32) !Synth {
+        if (rate != synth.sample_rate) return error.SampleRate;
+        const s2 = synth.temporal;
+        var w = try load(a, bytes, s2.architecture, s2.count, s2.extra);
+        defer w.deinit();
+        return .{ .model = try s2.Model.decode(&w) };
+    }
+
+    pub fn voice(self: *const Synth, start_sample: u64) SynthVoice {
+        return .{ .state = .{ .controller = &self.model.base, .residual = &self.model, .clock = start_sample } };
+    }
+};
+
+/// S3 has its own checkpoint ID and a learned release envelope.
+pub const Instrument = struct {
+    controller: synth.Controller,
+
+    pub fn init(a: A, bytes: []const u8, rate: u32) !Instrument {
+        if (rate != synth.sample_rate) return error.SampleRate;
+        var w = try load(a, bytes, synth.instrument.architecture, 2466, 2 * synth.outputs);
+        defer w.deinit();
+        return .{ .controller = try synth.Controller.init(a, &w) };
+    }
+
+    pub fn voice(self: *const Instrument, start_sample: u64) SynthVoice {
+        return .{ .state = .{ .controller = &self.controller, .sampled_patch = true, .clock = start_sample } };
+    }
+};
+
+pub const SynthVoice = struct {
+    state: synth.Voice,
+
+    /// Mono output. Pass a sorted queue of absolute sample events per voice.
+    /// Consumed events are removed from the front of the borrowed slice.
+    pub fn render(self: *SynthVoice, mono: []f32, events: *[]const SynthEvent) void {
+        self.state.render(mono, events);
+    }
+
+    pub fn reset(self: *SynthVoice, start_sample: u64) void {
+        self.state = .{ .controller = self.state.controller, .sampled_patch = self.state.sampled_patch, .residual = self.state.residual, .clock = start_sample };
+    }
+};
+
+const morph = @import("music/morph.zig");
+pub const MorphRack = @import("music/poly.zig").Rack;
+pub const MorphPath = @import("music/motion.zig").Path;
+pub const MorphTransport = @import("music/motion.zig").Transport;
+pub const MorphSpace = @import("music/space.zig").Space;
+pub const MorphLayer = morph.duo.Patch;
+pub const MorphPatch = morph.Patch;
+pub const MorphEvent = morph.Event;
+pub const MorphVoice = morph.Voice;
+pub const MorphCache = morph.Cache;
+
+/// S4. Load on a worker and keep at a stable address while voices are live.
+pub const Morph = struct {
+    model: morph.Model,
+
+    pub fn init(a: A, bytes: []const u8) !Morph {
+        var w = try load(a, bytes, morph.architecture, morph.count, 0);
+        defer w.deinit();
+        return .{ .model = try morph.Model.decode(w.pending) };
+    }
+    pub fn voice(self: *const Morph, rate: u32, start: u64) !MorphVoice {
+        return morph.Voice.init(&self.model, rate, start);
+    }
+};
+
+pub const flagship = @import("music/flagship.zig");

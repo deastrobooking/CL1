@@ -145,6 +145,20 @@ Both have only been run on synthesized audio. The note thresholds are untuned, a
 
 ## Music model prototypes
 
+[S5 Morph prototype](docs/CL1_Synth_S5.md) adds eight modulation routes, stereo unison, nonlinear filtering, modeled strings and resonators, scene exploration and a native Symbiosis rack instrument. It reuses the frozen S4 checkpoint.
+
+[S4.3 Morph](docs/CL1_Synth_S43.md) adds a second neural oscillator, hard sync, PWM, wavefolding, fractional FM, an amp envelope and stereo effects.
+
+[S4.2 Morph](docs/CL1_Synth_S42.md) adds independent note motion, touch gestures and a six-voice lower-zone MPE preview.
+
+[S4.1 Motion Designer](docs/CL1_Synth_S41.md) adds drawable tempo-synced routes, a harmonic FM operator and resonance.
+
+[S4 Morph](docs/CL1_Synth_S4.md) moves through virtual analog, wavetable and harmonic FM with a playable offline preview and native Zig voices.
+
+[S3 instrument modeling](docs/CL1_Synth_S3.md) fits a small playback model from externally prepared mono WAV notes.
+
+[S2 neural synth](docs/CL1_Synth_S2.md) adds a separately trained causal controller and a local playback API for 48 kHz hosts.
+
 `tools/zig build music -- all data/music` trains and scores all five models of the plan: Pitch and Voice (audio to MIDI), Drums and Kick (stem separation) and a neural synth controller. On synthesized fixtures only; see [docs/CL1_Music_Prototype.md](docs/CL1_Music_Prototype.md) for commands, results and what is not built.
 
 ## Layout

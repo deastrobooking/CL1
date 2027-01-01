@@ -53,6 +53,12 @@ pub const music = struct {
     pub const pitch = @import("music/pitch_model.zig");
     pub const voice = @import("music/voice_model.zig");
     pub const drums = @import("music/drum_model.zig");
+    pub const poly = @import("music/poly.zig");
+    pub const motion = @import("music/motion.zig");
+    pub const space = @import("music/space.zig");
+    pub const duo = @import("music/duo.zig");
+    pub const morph = @import("music/morph.zig");
+    pub const morph_train = @import("music/morph_train.zig");
     pub const synth = @import("music/synth_model.zig");
 };
 pub const data = struct {
@@ -93,6 +99,10 @@ test {
     std.testing.refAllDecls(data);
     std.testing.refAllDecls(audio);
     std.testing.refAllDecls(music);
+    _ = music.synth.temporal;
+    _ = music.synth.instrument;
     std.testing.refAllDecls(research);
     _ = @import("golden.zig");
 }
+
+pub const flagship = @import("music/flagship.zig");

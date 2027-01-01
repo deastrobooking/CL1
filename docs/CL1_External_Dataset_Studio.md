@@ -441,9 +441,13 @@ The generated pilot scored 25.05 dB on clean drums and 3.61 dB when using estima
 
 ### Synth — learn an actual patch
 
-The existing [2,466-parameter controller](../src/music/synth_model.zig) approximates a programmed function of eight controls. Its 34 outputs describe 32 harmonics, noise and level. Its benchmark measures approximation of that function. A new training loader is required to learn from instrument renders.
+[S4 Morph](CL1_Synth_S4.md) is a separate formula-trained oscillator. Its reference cycles are generated inside the external CLI. Rebuild them from source with the training command. No WAV files, DAW connection or dataset import are needed.
 
-First fit one owned patch. Estimate harmonic envelopes using known pitch and derive the residual noise level. Keep overall gain separate from normalized spectral shape. Compare a lookup table and the current network on held-out notes and articulations. If attack transients remain weak, add a causal residual controller with three width-three layers and dilations 1, 2 and 4. Compare audible attack quality, aliasing, controller response and worst callback duration before adding voices.
+The existing [2,466-parameter controller](../src/music/synth_model.zig) approximates a programmed function of eight controls. Its 34 outputs describe 32 harmonics, noise and level. Its benchmark measures approximation of that function. The [S3 instrument loader](CL1_Synth_S3.md) now trains from isolated WAV files and a patch.tsv manifest. Use its five-column format for the first external export.
+
+[S2](CL1_Synth_S2.md) now learns a causal correction from generated control sequences entirely in the external CLI. It requires no DAW data. For the first rendered instrument, prepare one owned patch outside Symbiosis. Pair dry mono 48 kHz renders with sample-indexed controls and patch version. Include isolated attacks and 500 ms of release. Reserve held-note changes and retriggers for future sequence models. Split by performance before slicing so neighboring windows stay together.
+
+Fit one patch. Estimate harmonic envelopes using known pitch and derive the residual noise level. Keep overall gain separate from normalized spectral shape. Compare a lookup table and the current network on held-out notes and articulations. Retrain S2 on the same targets and compare against S1 with explicit control smoothing. Compare audible attack quality, aliasing, controller response and worst callback duration before adding voices.
 
 ## 7. New models in priority order
 
