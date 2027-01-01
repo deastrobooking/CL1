@@ -32,6 +32,17 @@ pub const nn = struct {
     pub const optim = @import("nn/optim.zig");
 };
 pub const train = @import("train/optimizer.zig");
+/// The music model plan's signal layer: files, time, pitch, notes, spectra.
+pub const audio = struct {
+    pub const wav = @import("audio/wav.zig");
+    pub const clock = @import("audio/clock.zig");
+    pub const midi = @import("audio/midi.zig");
+    pub const resample = @import("audio/resample.zig");
+    pub const pitch = @import("audio/pitch.zig");
+    pub const notes = @import("audio/notes.zig");
+    pub const stft = @import("audio/stft.zig");
+    pub const stems = @import("audio/stems.zig");
+};
 pub const data = struct {
     pub const idx = @import("data/idx.zig");
     pub const cifar = @import("data/cifar.zig");
@@ -68,6 +79,7 @@ test {
     std.testing.refAllDecls(memory);
     std.testing.refAllDecls(compile);
     std.testing.refAllDecls(data);
+    std.testing.refAllDecls(audio);
     std.testing.refAllDecls(research);
     _ = @import("golden.zig");
 }

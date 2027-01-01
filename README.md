@@ -9,12 +9,14 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 206 tests: the engine, the guide modules, the int8 runtime and the MNIST application
+tools/zig build test                          # 234 tests: the engine, the guide modules, the int8 runtime and the applications
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then int8 export and integer-only inference
 tools/zig build runtime                       # the int8 runtime as a static library for a bare-metal Cortex-M4
 tools/zig build mnist                         # train and test on MNIST (needs the data, see below)
+tools/zig build cifar                         # residual network on CIFAR-10 (needs the data, see below)
+tools/zig build audio -- midi in.wav out.mid  # a solo bass or lead to MIDI; no trained model
 tools/zig build bench                         # baseline performance numbers
 ```
 
@@ -124,17 +126,33 @@ A prepared program fuses the convolution, channel bias, max pooling and ReLU of 
 | Parameters | 50,890 | 15,898 |
 | Test errors out of 10,000 | 283 | 158 |
 
+## CIFAR-10
+
+`tools/zig build cifar -- [directory] [--epochs N] [--blocks N] [--width N]` trains a residual network of depth 6n+2 with batch norm, global average pooling, He initialization, SGD with warmup and cosine decay, and random shifts and mirroring. It splits the training set 45000/5000, restores the best validation epoch and then reads the test set. Unpack the binary version of CIFAR-10 into `data/cifar/` (ignored by git). There is no engineering guide for this step; the design is this repository's own.
+
+On an Apple M3 Pro with 8 threads, `--epochs 20` with the default ResNet-8 (78,042 parameters) scored **84.71%** on the 10,000 test images (8,471 correct, cross-entropy 0.4516). Validation accuracy was still 84.00% and the last epoch was the one selected, so the run is not converged. Epochs took 80 to 125 s on a machine that was also compiling and testing.
+
+## Audio and MIDI
+
+The first stage of [the music model plan](docs/CL1_Music_Model_Plan.md), with no trained model in it:
+
+- `tools/zig build audio -- midi in.wav out.mid [--bpm N] [--left | --right]` turns one pitched source into notes and pitch bends, using normalized autocorrelation.
+- `tools/zig build audio -- oracle session-directory [output-directory]` reads `session.json` and its stem exports, checks them against the premaster, and scores passthrough, half gain and the oracle mask that a drum separator is to be measured against.
+
+Both have only been run on synthesized audio. The note thresholds are untuned, and a slide comes out as several notes. Neither command replaces an existing file.
+
 ## Layout
 
 | Path | Contents | Status |
 |---|---|---|
 | [src/core/](src/core/) | Signed strided layouts, alias classifier, storage, tensor handles, saved versions | Tested |
-| [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; softmax, layer norm and scan over the last axis; 2-D convolution and pooling; Clifford product | Tested |
+| [src/ops/](src/ops/) | Operator schema with stable IDs; scalar CPU kernels; packed FMA matmul; softmax cross-entropy; softmax, layer norm and scan over the last axis; 2-D convolution and pooling; batch norm; Clifford product | Tested |
 | [src/autograd/](src/autograd/) | Eager tape, logical gradients, view adjoints; the derivative rules both paths share | Tested |
 | [src/compile/](src/compile/) | Lowers a tape to an immutable program; allocation-free session | Tested against the eager tape |
 | [src/nn/](src/nn/) | Linear and LayerNorm layers, attention, MSE, simple SGD and Adam / AdamW | Tested |
 | [src/train/](src/train/) | Parameter groups, schedules, clipping, accumulation, checkpoints | Tested byte for byte against guide 07 |
-| [src/data/](src/data/) | Checked IDX (MNIST) reader and batch gather; seekable batch sampler | Tested |
+| [src/data/](src/data/) | Checked IDX (MNIST) and CIFAR-10 readers, augmentation; seekable batch sampler | Tested |
+| [src/audio/](src/audio/) | WAV files, sample clock, MIDI writer, resampler, correlation pitch tracker, note rules, STFT, stem manifest and oracle mask | Tested on synthesized audio |
 | [src/quant/](src/quant/) | Round-half-even quantizer, fake-quant, per-channel scales, calibrator, fixed-point rescale, int8 product, Q-format fixed point, int8 blob exporter | Tested; quantizer and int8 product equal NumPy exactly |
 | [src/runtime/](src/runtime/) | Integer-only MLP inference from a checked blob, C interface, bare-metal build | Tested on the host, with damaged blobs; cross-compiled, not run on hardware |
 | [src/golden.zig](src/golden.zig) | Engine against NumPy reference outputs | Tested |
@@ -142,7 +160,7 @@ A prepared program fuses the convolution, channel bias, max pooling and ReLU of 
 | [src/memory/](src/memory/) | Fixed-workspace planner and independent verifier | Tested; places every program's buffers |
 | [src/research/](src/research/) | Tensor train, latent refinement, checkpointed state-space scan, optical readout | Reference kernels, outside the tape |
 | [bench/](bench/) | Baseline harness | Runs |
-| [examples/](examples/) | XOR regression; three-class classifier with int8 export and runtime; MNIST | Run |
+| [examples/](examples/) | XOR regression; three-class classifier with int8 export and runtime; MNIST; CIFAR-10; the audio tool | Run |
 
 [docs/ROADMAP.md](docs/ROADMAP.md) lists what is built, what is not, and the order of the remaining work. [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md) sets the rules for bringing in outside projects.
 

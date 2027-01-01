@@ -21,8 +21,10 @@ The structured operations (Clifford, tensor train, scan) reuse the same layout, 
 | 06 Training engine | Lower a tape to a joint forward/backward plan, destroy the tape, run many updates | `src/compile/`, over all tape ops, with SGD and Adam / AdamW | — |
 | 07 Training state | Groups, schedules, clipping, weighted accumulation, transactional step, checkpoints | `src/train/`: runtime-sized, parameters stay in the session's tensors; same bytes as the guide's module | The data stream position is one `rng` word; the caller defines what it means |
 | 08 MNIST | IDX loading, masked batches, validation selection, held-out test | `examples/train_mnist.zig`, `src/data/idx.zig`, ignored labels, `Session.forward` | Single-threaded |
-| 09 CNN | NHWC convolution, max and average pooling with gradients, compiled into the plan | `src/ops/spatial.zig` (runtime geometry: stride, padding, dilation), `Tape.conv2d` / `pool2d`, `--cnn` | Single-threaded; symmetric zero padding only |
+| 09 CNN | NHWC convolution, max and average pooling with gradients, compiled into the plan | `src/ops/spatial.zig` (runtime geometry: stride, padding, dilation), `Tape.conv2d` / `pool2d`, `--cnn` | The direct kernels are single-threaded; with eight or more input channels under `fma_allowed` the convolution goes through im2col and the threaded GEMM. Symmetric zero padding only |
 | 10 Fast CNN kernels | Tiled convolution fused with bias, ReLU and pooling; compact winners; bounded backward | A program lowers conv2d, channel bias, 2x2 max pool, ReLU into `conv_pool` / `conv_pool_pull` (`spatial.ConvPool`), bit for bit equal to the eager tape | Only when the channel count is a multiple of 8, the output height even, its width a multiple of 4, and the image needs no gradient; other convolutions use the untiled kernel. No im2col variants or two-bit winners |
+| Deep residual networks (no guide document) | Batch norm, residual blocks, global average pooling, He initialization, wide convolution fast enough to train | `src/ops/norm.zig`, `spatial.zig` matrix route, `examples/train_cifar.zig`, `src/data/cifar.zig` | Running statistics live in the application and are not part of the checkpoint format; elementwise ops and batch norm are not threaded |
+| Music model plan, stage 0 | Sample clock, MIDI writer, correlation baseline, float WAV, manifest, unit mask, real oracle | `src/audio/`, `examples/audio.zig` | No recorded fixtures; no 256-lag feature table; STFT gradients and the trained models are stages 1 and 2 |
 
 The unified engine's eager tape still allocates on every step. A `Session` does not allocate after `bind`, which is the path for a real-time thread; no audio-thread harness exists to prove the timing side.
 
@@ -35,6 +37,10 @@ The same day, `zig build mnist -- --cnn` (`fma_allowed`), about 80 s including t
 ## Fused convolution
 
 2026-12-31, Apple M3 Pro, `zig build mnist -- --cnn` (ReleaseSafe, `fma_allowed`), whole run including validation, three alternating rounds with fusion off and on: 74.4, 86.9, 81.7 s unfused and 38.9, 42.0, 31.2 s fused. The machine was not idle and no kernel was timed on its own. The best checkpoint is byte for byte the same either way. Planned workspace fell from 3,211,280 floats (12.8 MB) to 1,122,432 (4.5 MB), and the program from 26 instructions to 17.
+
+## CIFAR-10 run
+
+2026-12-31, Apple M3 Pro, `zig build cifar -- --epochs 20` (ReleaseFast, `fma_allowed`, 8 threads), ResNet-8 width 16, 78,042 parameters, 158.6 MB planned workspace. Validation accuracy every fourth epoch: 66.72%, 73.02%, 80.16%, 82.68%, 84.00%. Epoch 20, the last, was selected. Test cross-entropy 0.4516, accuracy 84.71% (8471 / 10000). One seed; not compared with another framework on the same setup.
 
 ## Built beyond the guides
 
@@ -126,9 +132,10 @@ Control flow in the tape (4.1), multithreaded determinism (4.3), audio publicati
 
 ## Suggested order
 
-1. Run the runtime library on an emulated or real Cortex-M and compare its output bytes with the host's.
-2. A batch axis for matmul, then batched attention and a small transformer block.
-3. Reference outputs from PyTorch for the gates NumPy covers now, and for pooling.
-4. Convolution in the int8 runtime; per-channel scales in the blob.
-5. Tune the team threshold by measurement on an idle machine; tiling for the unfused convolution, and per-kernel timings in the bench.
-6. The checkpointed scan as the backward of the scan node, for long sequences.
+1. Music model plan, stage 1: a dry bass take and one aligned stem export to replace the synthesized fixtures, then the Pitch model and the real drum mask.
+2. Run the runtime library on an emulated or real Cortex-M and compare its output bytes with the host's.
+3. A batch axis for matmul, then batched attention and a small transformer block.
+4. Reference outputs from PyTorch for the gates NumPy covers now, and for pooling.
+5. Convolution in the int8 runtime; per-channel scales in the blob.
+6. Tune the team threshold by measurement on an idle machine; tiling for the unfused convolution, and per-kernel timings in the bench.
+7. The checkpointed scan as the backward of the scan node, for long sequences.

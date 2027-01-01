@@ -123,6 +123,27 @@ pub fn build(b: *std.Build) void {
     run_cifar.addPassthruArgs();
     b.step("cifar", "Train and test a residual network on CIFAR-10").dependOn(&run_cifar.step);
 
+    // zig build audio -- midi ... | oracle ...
+    const audio_tests = b.addTest(.{ .root_module = b.createModule(.{
+        .root_source_file = b.path("examples/audio.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "cl1", .module = mod }},
+    }) });
+    test_step.dependOn(&b.addRunArtifact(audio_tests).step);
+    const audio_tool = b.addExecutable(.{
+        .name = "cl1_audio",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/audio.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .imports = &.{.{ .name = "cl1", .module = fast }},
+        }),
+    });
+    const run_audio = b.addRunArtifact(audio_tool);
+    run_audio.addPassthruArgs();
+    b.step("audio", "Transcribe to MIDI, or score separation baselines").dependOn(&run_audio.step);
+
     // zig build bench -- always ReleaseFast, numbers are meaningless otherwise
     const bench_mod = b.addModule("cl1_fast", .{
         .root_source_file = b.path("src/root.zig"),

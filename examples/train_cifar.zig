@@ -387,7 +387,7 @@ pub fn fit(gpa: A, io: std.Io, dir: std.Io.Dir, data: Split, test_split: anytype
     }, 777);
     defer opt.deinit();
     if (set.log) std.debug.print("ResNet-{d} width {d}: {d} parameters, {d} instructions, {d} fused, workspace {d:.1} MB, {d} threads\n", .{
-        6 * set.blocks + 2,                                                             set.width,         opt.count(), model.program.code.len, model.program.fused,
+        6 * set.blocks + 2,                                                              set.width,    opt.count(), model.program.code.len, model.program.fused,
         @as(f64, @floatFromInt(model.program.workspace_len * @sizeOf(f32))) / 1048576.0, team.members,
     });
 
