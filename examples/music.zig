@@ -3,10 +3,10 @@
 //!   zig build music -- all DIR                 train and score everything
 //!   zig build music -- pitch DIR [--take wav contour.csv]...
 //!   zig build music -- voice DIR [--take wav contour.csv notes.json]...
-//!   zig build music -- drums DIR [--session DIR]...
+//!   zig build music -- drums DIR [--session DIR]... [--mix-fixtures]
 //!   zig build music -- kick DIR
 //!   zig build music -- synth DIR
-//!   zig build music -- midi DIR in.wav out.mid [--voice] [--bpm N]
+//!   zig build music -- midi DIR in.wav out.mid [--voice] [--refine] [--bpm N]
 //!   zig build music -- split DIR mix.wav OUTDIR [--kick]
 //!   zig build music -- play DIR out.wav
 //!
@@ -28,6 +28,7 @@ const Context = struct {
     dir: std.Io.Dir,
     team: *cl1.gemm.Team,
     scale: f64 = 1,
+    mix_fixtures: bool = false,
     log: std.ArrayList(u8) = .empty,
 
     fn say(c: *Context, comptime format: []const u8, args: anytype) !void {
@@ -98,7 +99,7 @@ fn trainPitch(c: *Context, real: []const music.fixtures.Take) !void {
 
 fn countFrames(takes: []const music.fixtures.Take) usize {
     var n: usize = 0;
-    for (takes) |t| n += t.contour.len;
+    for (takes) |t| n += music.pitch.Data.labeled(t);
     return n;
 }
 
@@ -110,6 +111,8 @@ fn scorePitch(c: *Context, w: *music.net.Weights) !void {
     defer truth.deinit(c.gpa);
     var learned: std.ArrayList(f32) = .empty;
     defer learned.deinit(c.gpa);
+    var refined: std.ArrayList(f32) = .empty;
+    defer refined.deinit(c.gpa);
     var baseline: std.ArrayList(f32) = .empty;
     defer baseline.deinit(c.gpa);
     for (held.list.items) |t| {
@@ -120,10 +123,11 @@ fn scorePitch(c: *Context, w: *music.net.Weights) !void {
         for (t.contour, found[0..t.contour.len], plain[0..t.contour.len]) |want, a, b| {
             try truth.append(c.gpa, want);
             try learned.append(c.gpa, a.pitch);
+            try refined.append(c.gpa, music.pitch.refine(a.pitch, b));
             try baseline.append(c.gpa, b.pitch);
         }
     }
-    for ([_]struct { name: []const u8, found: []const f32 }{ .{ .name = "learned ", .found = learned.items }, .{ .name = "baseline", .found = baseline.items } }) |row| {
+    for ([_]struct { name: []const u8, found: []const f32 }{ .{ .name = "learned ", .found = learned.items }, .{ .name = "refined ", .found = refined.items }, .{ .name = "baseline", .found = baseline.items } }) |row| {
         const s = try music.score.pitches(c.gpa, truth.items, row.found);
         try c.say("  held-out timbres, {s}: median {d:>5.1} cents, recall {d:>5.1}%, false voicing {d:>4.1}%, octave errors {d:.2}%", .{ row.name, s.median_cents, 100 * s.recall, 100 * s.false_voicing, 100 * s.octave });
     }
@@ -184,6 +188,7 @@ fn scoreVoice(c: *Context, pw: *music.net.Weights, vw: *music.net.Weights) !void
     var lists: [4]std.ArrayList(music.score.Event) = @splat(.empty);
     defer for (&lists) |*l| l.deinit(c.gpa);
     var offset: usize = 0;
+    var duration: usize = 0;
     for (held.list.items) |t| {
         const estimates = try music.pitch.track(c.gpa, pw, t.audio, c.team);
         defer c.gpa.free(estimates);
@@ -201,11 +206,12 @@ fn scoreVoice(c: *Context, pw: *music.net.Weights, vw: *music.net.Weights) !void
         const spans = try voiceSpans(c, vw, t.audio, track);
         defer c.gpa.free(spans);
         try collect(c.gpa, &lists[3], spans, offset);
+        duration += track.len;
         offset += track.len + 100;
     }
     for ([_][]const u8{ "plain rounding  ", "instrument rules", "Voice           " }, lists[1..]) |name, list| {
-        const s = try music.score.notes(c.gpa, lists[0].items, list.items, offset);
-        try c.say("  held-out takes, {s}: note F1 {d:.3}, {d:>5.1} edits/min ({d} missed, {d} extra of {d})", .{ name, s.f1, s.edits_per_minute, s.missed, s.extra, lists[0].items.len });
+        const s = try music.score.notes(c.gpa, lists[0].items, list.items, duration);
+        try c.say("  held-out takes, {s}: note F1 {d:.3}, {d:>5.1} unmatched events/min ({d} missed, {d} extra of {d})", .{ name, s.f1, s.edits_per_minute, s.missed, s.extra, lists[0].items.len });
     }
 }
 
@@ -318,23 +324,26 @@ fn separator(c: *Context, path: []const u8, head: music.drums.Head, clips: []con
     var w = music.net.Weights.init(c.gpa, 303);
     defer w.deinit();
     const began = c.now();
-    const loss = try music.drums.fit(c.gpa, &w, head, clips, .{ .steps = c.steps(steps) }, c.team);
+    const loss = try music.drums.fit(c.gpa, &w, head, clips, .{ .steps = c.steps(steps), .generated = if (c.mix_fixtures) fixture_count else 0 }, c.team);
     try c.say("{s}: {d} parameters, {d} clips, {d} steps, spectral error {d:.4}, {d:.1}s", .{ label, w.count(), clips.len, c.steps(steps), loss, c.since(began) });
     try w.save(c.io, c.dir, path, if (head == .real) music.drums.architecture_real else music.drums.architecture_complex);
 }
 
+const fixture_count = 32;
+
 fn trainDrums(c: *Context, sessions: []const []const u8) !void {
-    var train = try fixturePairs(c.gpa, .drums_from_mix, 4000, if (sessions.len == 0) 32 else 0);
+    var train = try fixturePairs(c.gpa, .drums_from_mix, 4000, if (sessions.len == 0 or c.mix_fixtures) fixture_count else 0);
     defer train.deinit(c.gpa);
     for (sessions) |path| {
         var dir = try std.Io.Dir.cwd().openDir(c.io, path, .{});
         defer dir.close(c.io);
         var s = try audio.stems.Session.open(c.gpa, c.io, dir);
         defer s.deinit(c.gpa);
-        // The band layout means these frequencies only at 48 kHz.
-        if (s.rate != 48000) return error.SampleRate;
+        try s.checkTraining();
+        if (s.mix.frames() < 32768) return error.ShortTake;
         try train.add(c.gpa, s.mix.data, s.drums.data, s.rate);
     }
+    if (c.mix_fixtures) try c.say("Alternating generated clips ({d}) and supplied sessions ({d})", .{ fixture_count, sessions.len });
     var held = try fixturePairs(c.gpa, .drums_from_mix, 9700, 4);
     defer held.deinit(c.gpa);
     // The two heads get the same data, steps and loss.
@@ -345,7 +354,7 @@ fn trainDrums(c: *Context, sessions: []const []const u8) !void {
         defer w.deinit();
         const began = c.now();
         const steps = c.steps(60);
-        const t = try music.drums.fineTune(c.gpa, &w, .real, train.clips.items, 32768, .{ .steps = steps, .rate = 2e-4 }, c.team);
+        const t = try music.drums.fineTune(c.gpa, &w, .real, train.clips.items, 32768, .{ .steps = steps, .rate = 2e-4, .generated = if (c.mix_fixtures) fixture_count else 0 }, c.team);
         try c.say("  waveform fine-tune of the real head, {d} steps: loss {d:.4} -> {d:.4}, {d:.1}s", .{ steps, t.first, t.last, c.since(began) });
         try w.save(c.io, c.dir, "drums.cl1m", music.drums.architecture_real);
     }
@@ -498,7 +507,7 @@ fn play(c: *Context, path: []const u8, replace: bool) !void {
 
 // ---------------------------------------------------------------- Use
 
-fn transcribe(c: *Context, in: []const u8, out: []const u8, use_voice: bool, bpm: f64) !void {
+fn transcribe(c: *Context, in: []const u8, out: []const u8, use_voice: bool, bpm: f64, refine: bool) !void {
     var pw = try c.weights("pitch.cl1m", music.pitch.architecture);
     defer pw.deinit();
     const cwd = std.Io.Dir.cwd();
@@ -514,6 +523,10 @@ fn transcribe(c: *Context, in: []const u8, out: []const u8, use_voice: bool, bpm
     const frames = try c.gpa.alloc(audio.pitch.Frame, track.len);
     defer c.gpa.free(frames);
     for (frames, track) |*f, e| f.* = e.frame();
+    // Keep Voice features consistent with the checkpoint it trained on.
+    if (refine) for (frames, 0..) |*frame, m| {
+        if (frame.pitch > 0) frame.pitch = music.pitch.refine(frame.pitch, audio.pitch.analyze(x, m * audio.pitch.hop, .{}));
+    };
     const spans = if (use_voice) spans: {
         var vw = try c.weights("voice.cl1m", music.voice.architecture);
         defer vw.deinit();
@@ -549,9 +562,10 @@ fn split(c: *Context, in: []const u8, out_path: []const u8, kick: bool) !void {
 // ---------------------------------------------------------------- Main
 
 const usage =
-    \\usage: all|pitch|voice|drums|kick|synth DIR [--scale N] [--take ...] [--session DIR]
-    \\       midi DIR in.wav out.mid [--voice] [--bpm N]
+    \\usage: all|pitch|voice|drums|kick|synth DIR [--scale N] [--take ...] [--session DIR] [--mix-fixtures]
+    \\       midi DIR in.wav out.mid [--voice] [--refine] [--bpm N]
     \\       split DIR mix.wav OUTDIR [--kick]
+    \\       score-pitch DIR
     \\       play DIR out.wav
     \\
 ;
@@ -583,6 +597,7 @@ pub fn main(init: std.process.Init) !void {
     defer takes.deinit(gpa);
     var use_voice = false;
     var kick = false;
+    var refine = false;
     var bpm: f64 = 120;
     var i: usize = 3;
     while (i < args.len) : (i += 1) {
@@ -590,6 +605,8 @@ pub fn main(init: std.process.Init) !void {
         const left = args.len - i - 1;
         if (std.mem.eql(u8, a, "--voice")) {
             use_voice = true;
+        } else if (std.mem.eql(u8, a, "--refine")) {
+            refine = true;
         } else if (std.mem.eql(u8, a, "--kick")) {
             kick = true;
         } else if (std.mem.eql(u8, a, "--bpm") and left >= 1) {
@@ -599,11 +616,15 @@ pub fn main(init: std.process.Init) !void {
             i += 1;
             c.scale = try std.fmt.parseFloat(f64, args[i]);
             if (!(c.scale > 0 and c.scale <= 1000)) return error.BadArgument;
+        } else if (std.mem.eql(u8, a, "--mix-fixtures")) {
+            c.mix_fixtures = true;
         } else if (std.mem.eql(u8, a, "--session") and left >= 1) {
             i += 1;
             try sessions.append(gpa, args[i]);
         } else if (std.mem.eql(u8, a, "--take") and left >= 2) {
-            const notes: ?[]const u8 = if (std.mem.eql(u8, command, "voice") and left >= 3) args[i + 3] else null;
+            const needs_notes = std.mem.eql(u8, command, "voice") or std.mem.eql(u8, command, "all");
+            if (needs_notes and (left < 3 or std.mem.startsWith(u8, args[i + 3], "--"))) return error.MissingNotes;
+            const notes: ?[]const u8 = if (needs_notes) args[i + 3] else null;
             try takes.list.append(gpa, try music.labels.load(gpa, io, cwd, args[i + 1], args[i + 2], notes));
             i += if (notes != null) 3 else 2;
         } else if (std.mem.startsWith(u8, a, "--")) {
@@ -612,6 +633,8 @@ pub fn main(init: std.process.Init) !void {
         } else try rest.append(gpa, a);
     }
     const all = std.mem.eql(u8, command, "all");
+    if (refine and !std.mem.eql(u8, command, "midi")) return error.BadArgument;
+    if (c.mix_fixtures and (!std.mem.eql(u8, command, "drums") or sessions.items.len == 0)) return error.BadArgument;
     var ran = false;
     if (all or std.mem.eql(u8, command, "pitch")) {
         try trainPitch(&c, takes.list.items);
@@ -636,8 +659,12 @@ pub fn main(init: std.process.Init) !void {
     if (ran) {
         const name = if (all) "scorecard.txt" else try std.fmt.allocPrint(init.arena.allocator(), "scorecard-{s}.txt", .{command});
         try dir.writeFile(io, .{ .sub_path = name, .data = c.log.items });
+    } else if (std.mem.eql(u8, command, "score-pitch") and rest.items.len == 0) {
+        var pw = try c.weights("pitch.cl1m", music.pitch.architecture);
+        defer pw.deinit();
+        try scorePitch(&c, &pw);
     } else if (std.mem.eql(u8, command, "midi") and rest.items.len == 2) {
-        try transcribe(&c, rest.items[0], rest.items[1], use_voice, bpm);
+        try transcribe(&c, rest.items[0], rest.items[1], use_voice, bpm, refine);
     } else if (std.mem.eql(u8, command, "split") and rest.items.len == 2) {
         try split(&c, rest.items[0], rest.items[1], kick);
     } else if (std.mem.eql(u8, command, "play") and rest.items.len == 1) {

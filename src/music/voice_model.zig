@@ -104,17 +104,16 @@ const Shape = struct { batch: usize, frames: usize, training: bool };
 
 fn build(s: Shape, g: *net.Graph) anyerror!?net.ValueId {
     const t = g.tape;
-    const x = try g.input(&.{ s.batch, s.frames, 1, features });
-    var h = try g.conv(x, 1, 1, features, channels, .{}, .{ .he = features });
+    const x = try g.input(&.{ s.batch, s.frames, features });
+    var h = try g.conv1d(x, 1, features, channels, .{}, .{ .he = features });
     for ([_]usize{ 1, 2, 4, 8, 16 }) |d| {
-        // Time is padded and dilated; the width of one is left alone.
-        const branch = try g.conv(h, 3, 1, channels, channels, .{ .padding = d, .dilation = d, .padding_w = 0, .dilation_w = 1 }, .{ .small = 3 * channels });
+        const branch = try g.conv1d(h, 3, channels, channels, .{ .padding = .same, .dilation = d }, .{ .small = 3 * channels });
         h = try t.add(h, try t.relu(branch));
     }
     var loss: ?net.ValueId = null;
     // Active, attack and release, each two classes; attacks count double.
     for ([_]f32{ 1, 2, 1 }) |weight| {
-        const head = try g.conv(h, 1, 1, channels, 2, .{}, .{ .small = channels });
+        const head = try g.conv1d(h, 1, channels, 2, .{}, .{ .small = channels });
         try g.output(head);
         if (!s.training) continue;
         const rows = try t.reshape(head, &.{ s.batch * s.frames, 2 });

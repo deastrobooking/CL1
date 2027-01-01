@@ -312,6 +312,20 @@ pub const Tape = struct {
         return tape.apply(.geometric, a, b, x.dims());
     }
 
+    /// Dense [batch,time,input] and [tap,input,output]. The singleton
+    /// width is a view, so eager and planned execution share the Conv2D VJP.
+    pub fn conv1d(tape: *Tape, x: ValueId, w: ValueId, options: @import("../ops/temporal.zig").Options) !ValueId {
+        const a = (try tape.value(x)).l;
+        const k = (try tape.value(w)).l;
+        if (a.rank != 3 or k.rank != 3 or a.d[0] == 0 or a.d[2] != k.d[1]) return error.Shape;
+        const o = try options.spatialOptions(k.d[0]);
+        const input = try tape.reshape(x, &.{ a.d[0], a.d[1], 1, a.d[2] });
+        const kernel = try tape.reshape(w, &.{ k.d[0], 1, k.d[1], k.d[2] });
+        const y = try tape.conv2d(input, kernel, o);
+        const shape = (try tape.value(y)).l;
+        return tape.reshape(y, &.{ shape.d[0], shape.d[1], shape.d[3] });
+    }
+
     /// Cross-correlation of images [n, h, w, ci] with filters
     /// [kh, kw, ci, co], giving [n, oh, ow, co]. Add a [co] value for a bias.
     pub fn conv2d(tape: *Tape, x: ValueId, w: ValueId, o: spatial.ConvOptions) !ValueId {

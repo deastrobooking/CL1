@@ -16,13 +16,14 @@ const lanes = 8;
 
 pub const Error = error{ Shape, Overflow };
 
-/// The same stride, padding and dilation on both spatial axes.
+/// Shared stride. A temporal kernel can pad the past and future independently.
 /// `padding` and `dilation` apply to both axes unless the width is given its
 /// own, as a temporal kernel of width one needs.
 pub const ConvOptions = struct {
     stride: usize = 1,
     padding: usize = 0,
     dilation: usize = 1,
+    padding_bottom: ?usize = null,
     padding_w: ?usize = null,
     dilation_w: ?usize = null,
 
@@ -39,10 +40,10 @@ pub const PoolKind = enum { max, average };
 pub const PoolOptions = struct { kind: PoolKind = .max, size: usize, stride: usize };
 
 /// The one place output sizes are computed, for forward and backward alike.
-fn outputSize(input: usize, kernel: usize, stride: usize, padding: usize, dilation: usize) Error!usize {
+fn outputSize(input: usize, kernel: usize, stride: usize, padding: usize, after: usize, dilation: usize) Error!usize {
     if (input == 0 or kernel == 0 or stride == 0 or dilation == 0) return error.Shape;
     const span = try std.math.add(usize, 1, try std.math.mul(usize, kernel - 1, dilation));
-    const wide = try std.math.add(usize, input, try std.math.mul(usize, padding, 2));
+    const wide = try std.math.add(usize, input, try std.math.add(usize, padding, after));
     if (span > wide) return error.Shape;
     return (wide - span) / stride + 1;
 }
@@ -70,8 +71,8 @@ pub const Conv = struct {
             .kh = k.d[0],
             .kw = k.d[1],
             .co = k.d[3],
-            .oh = try outputSize(x.d[1], k.d[0], o.stride, o.padding, o.dilation),
-            .ow = try outputSize(x.d[2], k.d[1], o.stride, o.padW(), o.dilW()),
+            .oh = try outputSize(x.d[1], k.d[0], o.stride, o.padding, o.padding_bottom orelse o.padding, o.dilation),
+            .ow = try outputSize(x.d[2], k.d[1], o.stride, o.padW(), o.padW(), o.dilW()),
             .o = o,
         };
     }
@@ -385,8 +386,8 @@ pub const Pool = struct {
             .h = x.d[1],
             .w = x.d[2],
             .c = x.d[3],
-            .oh = try outputSize(x.d[1], o.size, o.stride, 0, 1),
-            .ow = try outputSize(x.d[2], o.size, o.stride, 0, 1),
+            .oh = try outputSize(x.d[1], o.size, o.stride, 0, 0, 1),
+            .ow = try outputSize(x.d[2], o.size, o.stride, 0, 0, 1),
             .o = o,
         };
     }
@@ -491,6 +492,7 @@ pub const ConvPool = struct {
     pub fn init(c: Conv) ?ConvPool {
         if (c.co % lanes != 0 or c.oh % 2 != 0 or c.ow % 4 != 0) return null;
         // The tiled kernel takes one padding and dilation for both axes.
+        if ((c.o.padding_bottom orelse c.o.padding) != c.o.padding) return null;
         if (c.o.padW() != c.o.padding or c.o.dilW() != c.o.dilation) return null;
         return .{ .c = c };
     }
@@ -674,10 +676,10 @@ test "output sizes, including stride, padding and dilation" {
         .{ .in = 28, .k = 5, .s = 2, .p = 2, .d = 1, .out = 14 },
         .{ .in = 28, .k = 3, .s = 1, .p = 2, .d = 2, .out = 28 },
         .{ .in = 5, .k = 2, .s = 2, .p = 1, .d = 2, .out = 3 },
-    }) |c| try T.expectEqual(c.out, try outputSize(c.in, c.k, c.s, c.p, c.d));
-    try T.expectError(error.Shape, outputSize(3, 5, 1, 0, 1));
-    try T.expectError(error.Shape, outputSize(3, 2, 0, 0, 1));
-    try T.expectError(error.Overflow, outputSize(3, 2, 1, std.math.maxInt(usize), 1));
+    }) |c| try T.expectEqual(c.out, try outputSize(c.in, c.k, c.s, c.p, c.p, c.d));
+    try T.expectError(error.Shape, outputSize(3, 5, 1, 0, 0, 1));
+    try T.expectError(error.Shape, outputSize(3, 2, 0, 0, 0, 1));
+    try T.expectError(error.Overflow, outputSize(3, 2, 1, std.math.maxInt(usize), 0, 1));
 }
 
 // Every value here is a small dyadic number, so f32 is exact and each check

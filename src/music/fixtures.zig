@@ -19,11 +19,14 @@ pub const Take = struct {
     audio: []f32,
     /// Measured pitch of each frame in MIDI units; zero where unpitched.
     contour: []f32,
+    /// Generated takes are fully labeled. Imported gaps are unknown, not rests.
+    known: ?[]bool = null,
     notes: []Note,
 
     pub fn deinit(t: *Take, gpa: A) void {
         gpa.free(t.audio);
         gpa.free(t.contour);
+        if (t.known) |k| gpa.free(k);
         gpa.free(t.notes);
     }
 };

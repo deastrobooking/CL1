@@ -75,9 +75,14 @@ pub const Data = struct {
         gpa.free(d.y);
     }
 
+    pub fn labeled(t: fixtures.Take) usize {
+        const known = t.known orelse return t.contour.len;
+        return std.mem.countScalar(bool, known, true);
+    }
+
     pub fn fromTakes(gpa: A, takes: []const fixtures.Take) !Data {
         var n: usize = 0;
-        for (takes) |t| n += t.contour.len;
+        for (takes) |t| n += labeled(t);
         if (n == 0) return error.NoData;
         const x = try gpa.alloc(f32, n * features);
         errdefer gpa.free(x);
@@ -86,6 +91,12 @@ pub const Data = struct {
         for (takes) |t| {
             var previous: ?f32 = null;
             for (t.contour, 0..) |p, m| {
+                if (t.known) |known| {
+                    if (!known[m]) {
+                        previous = null;
+                        continue;
+                    }
+                }
                 describe(t.audio, m * pitch.hop, &previous, x[at * features ..][0..features]);
                 y[at] = classOf(p);
                 at += 1;
@@ -217,6 +228,23 @@ pub fn decode(logits: []const f32, level: f32) Estimate {
         .octave = octave,
         .level = level,
     };
+}
+
+/// The neural decoder owns voicing and register. Trust the interpolated
+/// period only when both estimates agree to within half a semitone.
+pub fn refine(estimate: f32, peak: pitch.Frame) f32 {
+    if (estimate > 0 and peak.pitch > 0 and peak.confidence >= 0.9 and @abs(estimate - peak.pitch) <= 0.5)
+        return peak.pitch;
+    return estimate;
+}
+
+test "correlation refines pitch without changing voicing or following octave jumps" {
+    var peak = pitch.Frame{ .pitch = 60.07, .confidence = 0.96, .level = 0.1 };
+    try std.testing.expectEqual(peak.pitch, refine(60, peak));
+    try std.testing.expectEqual(@as(f32, 0), refine(0, peak));
+    try std.testing.expectEqual(@as(f32, 72), refine(72, peak));
+    peak.confidence = 0.3;
+    try std.testing.expectEqual(@as(f32, 60), refine(60, peak));
 }
 
 const batch_frames = 256;

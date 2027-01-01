@@ -10,11 +10,13 @@ const A = std.mem.Allocator;
 pub const Transform = stft.Stft(2048, 512);
 
 /// The fields of the plan's manifest that separation needs.
+pub const Split = enum { train, validation, test_locked };
+
 pub const Manifest = struct {
     schema: u32,
     family: []const u8,
     take: []const u8,
-    split: enum { train, validation, test_locked },
+    split: Split,
     sample_rate: u32,
     length_samples: u64,
     audio: struct {
@@ -31,12 +33,24 @@ fn plain(name: []const u8) !void {
 }
 
 pub const Session = struct {
+    split: Split,
+
     rate: u32,
     drums: wav.Sound,
     rest: wav.Sound,
     mix: wav.Sound,
     /// The premaster against drums + rest, when the manifest names one.
     null_check: ?Residual,
+
+    /// Inspection can open any split. Check this before copying data into training.
+    pub fn checkTraining(s: *const Session) !void {
+        if (s.split != .train) return error.NotTrainingSplit;
+        if (s.rate != 48000) return error.SampleRate;
+        if (s.null_check) |r| {
+            if (!std.math.isFinite(r.peak) or !std.math.isFinite(r.relative) or r.peak > 1e-4 or r.relative > -60 and r.peak > 1e-7)
+                return error.PremasterMismatch;
+        }
+    }
 
     pub fn deinit(s: *Session, gpa: A) void {
         s.drums.deinit(gpa);
@@ -77,7 +91,7 @@ pub const Session = struct {
             defer reference.deinit(gpa);
             check = residual(reference.data, data);
         }
-        return .{ .rate = m.sample_rate, .drums = drums, .rest = rest, .mix = .{ .rate = m.sample_rate, .channels = 2, .data = data }, .null_check = check };
+        return .{ .split = m.split, .rate = m.sample_rate, .drums = drums, .rest = rest, .mix = .{ .rate = m.sample_rate, .channels = 2, .data = data }, .null_check = check };
     }
 };
 
@@ -231,6 +245,14 @@ test "a session loads, nulls against its premaster and refuses bad pairs" {
     var s = try Session.open(T.allocator, T.io, tmp.dir);
     defer s.deinit(T.allocator);
     try T.expectEqual(@as(f32, 0), s.null_check.?.peak);
+    try s.checkTraining();
+    s.split = .validation;
+    try T.expectError(error.NotTrainingSplit, s.checkTraining());
+    s.split = .test_locked;
+    try T.expectError(error.NotTrainingSplit, s.checkTraining());
+    s.split = .train;
+    s.null_check = .{ .peak = 0.01, .relative = -20 };
+    try T.expectError(error.PremasterMismatch, s.checkTraining());
     try write(tmp.dir, try std.fmt.bufPrint(&buf, manifest, .{"short.wav"}));
     try T.expectError(error.Length, Session.open(T.allocator, T.io, tmp.dir));
     try write(tmp.dir, try std.fmt.bufPrint(&buf, manifest, .{"../r.wav"}));

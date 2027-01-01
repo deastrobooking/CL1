@@ -19,6 +19,7 @@ pub const schema = @import("ops/schema.zig");
 pub const cpu = @import("ops/cpu.zig");
 pub const clifford = @import("ops/clifford.zig");
 pub const gemm = @import("ops/gemm.zig");
+pub const temporal = @import("ops/temporal.zig");
 pub const spatial = @import("ops/spatial.zig");
 pub const norm = @import("ops/norm.zig");
 pub const rows = @import("ops/rows.zig");

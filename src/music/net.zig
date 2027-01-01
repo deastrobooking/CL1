@@ -77,7 +77,13 @@ pub const Weights = struct {
         if (w.tensors.items.len != 0) return error.AlreadyBuilt;
         const bytes = try dir.readFileAlloc(io, path, w.gpa, .limited(64 << 20));
         defer w.gpa.free(bytes);
-        if (bytes.len < 20 or bytes.len % 4 != 0 or !std.mem.eql(u8, bytes[0..4], magic)) return error.Format;
+        try w.loadBytes(bytes, architecture);
+    }
+
+    /// Decode a host-owned checkpoint without retaining the source bytes.
+    pub fn loadBytes(w: *Weights, bytes: []const u8, architecture: u32) !void {
+        if (w.tensors.items.len != 0) return error.AlreadyBuilt;
+        if (bytes.len > 64 << 20 or bytes.len < 20 or bytes.len % 4 != 0 or !std.mem.eql(u8, bytes[0..4], magic)) return error.Format;
         const at = struct {
             fn f(b: []const u8, i: usize) u32 {
                 return std.mem.readInt(u32, b[i * 4 ..][0..4], .little);
@@ -88,12 +94,15 @@ pub const Weights = struct {
         if (at(bytes, 1) != architecture) return error.Architecture;
         const extra: usize = at(bytes, 2);
         const total: usize = at(bytes, 3);
-        if (words != 5 + extra + total) return error.Format;
+        if (total == 0 or extra > words - 5 or total != words - 5 - extra) return error.Format;
         const e = try w.gpa.alloc(f32, extra);
         errdefer w.gpa.free(e);
         const p = try w.gpa.alloc(f32, total);
+        errdefer w.gpa.free(p);
         for (e, 0..) |*v, i| v.* = @bitCast(at(bytes, 4 + i));
         for (p, 0..) |*v, i| v.* = @bitCast(at(bytes, 4 + extra + i));
+        for (e) |v| if (!std.math.isFinite(v)) return error.NonFinite;
+        for (p) |v| if (!std.math.isFinite(v)) return error.NonFinite;
         w.gpa.free(w.extra);
         w.gpa.free(w.pending);
         w.extra = e;
@@ -168,6 +177,13 @@ pub const Graph = struct {
         const w = try g.param(&.{ in, out }, how, 0);
         const b = try g.param(&.{out}, .{ .constant = 0 }, 0);
         return g.tape.add(try g.tape.matmul(x, w), b);
+    }
+
+    /// Time-major within each batch. Flat checkpoint order matches [k,1,ci,co].
+    pub fn conv1d(g: *Graph, x: ValueId, taps: usize, ci: usize, co: usize, o: @import("../ops/temporal.zig").Options, how: Init) !ValueId {
+        const w = try g.param(&.{ taps, ci, co }, how, 0);
+        const b = try g.param(&.{co}, .{ .constant = 0 }, 0);
+        return g.tape.add(try g.tape.conv1d(x, w, o), b);
     }
 
     /// x [n, h, w, ci] through [kh, kw, ci, co] filters, with a bias.
@@ -347,4 +363,21 @@ test "a runner fits a line, and weights reload into the same kind only" {
     defer r.deinit();
     try T.expectEqual(w.tensors.items[0].st.data[0], other.tensors.items[0].st.data[0]);
     try T.expectEqualSlices(f32, &.{ 5, 6 }, other.extra);
+}
+
+test "in-memory checkpoint rejects empty parameters, corrupt data and nonfinite weights" {
+    var w = Weights.init(T.allocator, 1);
+    defer w.deinit();
+    var bytes: [24]u8 = @splat(0);
+    @memcpy(bytes[0..4], magic);
+    std.mem.writeInt(u32, bytes[4..8], 7, .little);
+    std.mem.writeInt(u32, bytes[16..20], std.hash.Crc32.hash(bytes[0..16]), .little);
+    try T.expectError(error.Format, w.loadBytes(bytes[0..20], 7));
+    std.mem.writeInt(u32, bytes[12..16], 1, .little);
+    std.mem.writeInt(u32, bytes[16..20], @bitCast(std.math.nan(f32)), .little);
+    std.mem.writeInt(u32, bytes[20..24], std.hash.Crc32.hash(bytes[0..20]), .little);
+    try T.expectError(error.NonFinite, w.loadBytes(&bytes, 7));
+    bytes[16] ^= 1;
+    try T.expectError(error.Checksum, w.loadBytes(&bytes, 7));
+    try T.expectEqual(@as(usize, 0), w.pending.len);
 }

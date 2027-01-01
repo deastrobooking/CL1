@@ -4,12 +4,14 @@ A native Zig engine for model training and predictable inference. No package dep
 
 The design comes from the engineering guides in [docs/](docs/). Each guide carries a complete standalone Zig module. This repository keeps those modules in-tree as tested references and builds one unified engine from them.
 
+[Symbiosis integration](docs/CL1_Symbiosis_Integration.md) · [Temporal neural networks](docs/CL1_Native_Temporal_Neural_Networks.md) · [External Dataset Studio](docs/CL1_External_Dataset_Studio.md)
+
 ## Quick start
 
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.
 
 ```sh
-tools/zig build test                          # 250 tests: the engine, the guide modules, the int8 runtime and the applications
+tools/zig build test                          # the engine, the guide modules, the int8 runtime and the applications
 tools/zig build test -Doptimize=ReleaseSafe   # same tests, optimized with safety checks
 tools/zig build example                       # train a 2-8-1 MLP on XOR
 tools/zig build classify                      # softmax classifier, then int8 export and integer-only inference

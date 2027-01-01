@@ -696,3 +696,41 @@ test "a residual block with batch norm equals the eager tape" {
         try parity(residual, residual_shapes, &.{ 2, 3 }, policy, 1);
     }
 }
+
+fn causalStack(t: *Tape, v: []const ValueId) !ValueId {
+    const h = try t.conv1d(v[0], v[1], .{ .padding = .causal, .dilation = 2 });
+    const y = try t.conv1d(try t.relu(h), v[2], .{ .padding = .same, .stride = 2 });
+    return t.sum(try t.mul(y, y));
+}
+
+test "temporal stack lowers with both gradients and no execution allocations" {
+    const shapes: []const []const usize = &.{ &.{ 2, 11, 3 }, &.{ 3, 3, 9 }, &.{ 2, 9, 2 } };
+    try parity(causalStack, shapes, &.{ 0, 1, 2 }, .strict, 0);
+    try parity(causalStack, shapes, &.{ 1, 2 }, .fma_allowed, 0);
+}
+
+test "causal dilated time taps, input and parameter adjoints and streaming agree" {
+    const temporal = @import("../ops/temporal.zig");
+    const input = [_]f32{ 1, 2, 3, 4, 5 };
+    const taps = [_]f32{ 2, 3, 4 };
+    var x = try Tensor.from(alloc, &.{ 1, 5, 1 }, &input);
+    defer x.deinit();
+    var w = try Tensor.from(alloc, &.{ 3, 1, 1 }, &taps);
+    defer w.deinit();
+    var tape = Tape.init(alloc);
+    defer tape.deinit();
+    const a = try tape.leaf(x, true);
+    const b = try tape.leaf(w, true);
+    const y = try tape.conv1d(a, b, .{ .padding = .causal, .dilation = 2 });
+    const data = (try (try tape.value(y)).span()).?;
+    try T.expectEqualSlices(f32, &.{ 4, 8, 15, 22, 31 }, data);
+    var g = try tape.backwardSeeded(alloc, y, &input);
+    defer g.deinit();
+    try T.expectEqualSlices(f32, &.{ 23, 20, 27, 16, 20 }, g.get(a).?);
+    try T.expectEqualSlices(f32, &.{ 5, 26, 55 }, g.get(b).?);
+    var memory: [10]f32 = undefined;
+    var stream = try temporal.Stream.init(3, 1, 1, 2, &taps, &memory);
+    var out: [5]f32 = undefined;
+    try stream.process(&input, &out);
+    try T.expectEqualSlices(f32, data, &out);
+}

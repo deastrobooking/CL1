@@ -149,12 +149,34 @@ pub const Clip = struct { mix: wav.Sound, target: wav.Sound };
 
 const Prepared = struct { mix: Spectrum, target: Spectrum };
 
-pub const Train = struct { steps: u64 = 300, frames: usize = 64, rate: f64 = 1e-3, seed: u64 = 17 };
+pub const Train = struct {
+    steps: u64 = 300,
+    frames: usize = 64,
+    rate: f64 = 1e-3,
+    seed: u64 = 17,
+    /// When nonzero, alternate between the prefix of generated clips and the sessions.
+    generated: usize = 0,
+
+    fn draw(set: Train, r: std.Random, step: usize, count: usize) usize {
+        if (set.generated == 0) return r.uintLessThan(usize, count);
+        if (step % 2 == 0) return r.uintLessThan(usize, set.generated);
+        return set.generated + r.uintLessThan(usize, count - set.generated);
+    }
+};
+
+test "mixed drum training balances sources independently of clip counts" {
+    const set = Train{ .generated = 32 };
+    var prng = std.Random.DefaultPrng.init(7);
+    for (0..400) |i| {
+        const k = set.draw(prng.random(), i, 36);
+        try std.testing.expect(k < 36 and (k < 32) == (i % 2 == 0));
+    }
+}
 
 /// Returns the mean complex squared error over the last tenth of the steps,
 /// as a fraction of the target's energy.
 pub fn fit(gpa: A, weights: *net.Weights, head: Head, clips: []const Clip, set: Train, team: ?*gemm.Team) !f32 {
-    if (clips.len == 0) return error.NoData;
+    if (clips.len <= set.generated) return error.NoData;
     const plan = try gpa.create(Transform);
     defer gpa.destroy(plan);
     plan.* = Transform.init();
@@ -189,7 +211,7 @@ pub fn fit(gpa: A, weights: *net.Weights, head: Head, clips: []const Clip, set: 
     for (0..set.steps) |step| {
         var prng = std.Random.DefaultPrng.init(set.seed +% step *% 0x9e3779b97f4a7c15);
         const r = prng.random();
-        const d = data[r.uintLessThan(usize, data.len)];
+        const d = data[set.draw(r, step, data.len)];
         const first: isize = @intCast(r.uintLessThan(usize, d.mix.frames -| set.frames + 1));
         describe(d.mix, first - context, frames, try runner.input(0));
         const power = try runner.input(1);
@@ -325,6 +347,7 @@ pub fn waveformLoss(gpa: A, d: []const f32, want: []const f32, grad: []f32) !f64
 /// runs the network, measures the loss of the print and returns its gradient
 /// through the inverse transform to the gains.
 pub fn fineTune(gpa: A, weights: *net.Weights, head: Head, clips: []const Clip, samples: usize, set: Train, team: ?*gemm.Team) !struct { first: f64, last: f64 } {
+    if (clips.len <= set.generated) return error.NoData;
     const plan = try gpa.create(Transform);
     defer gpa.destroy(plan);
     plan.* = Transform.init();
@@ -350,7 +373,7 @@ pub fn fineTune(gpa: A, weights: *net.Weights, head: Head, clips: []const Clip, 
     for (0..set.steps) |step| {
         var prng = std.Random.DefaultPrng.init(set.seed +% step *% 0x9e3779b97f4a7c15);
         const r = prng.random();
-        const clip = clips[r.uintLessThan(usize, clips.len)];
+        const clip = clips[set.draw(r, step, clips.len)];
         if (clip.mix.frames() < samples) return error.ShortTake;
         const at = r.uintLessThan(usize, clip.mix.frames() - samples + 1);
         const part = wav.Sound{ .rate = clip.mix.rate, .channels = 2, .data = clip.mix.data[2 * at ..][0 .. 2 * samples] };

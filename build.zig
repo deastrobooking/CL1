@@ -10,10 +10,31 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    // Host-facing module. The DAW supplies model bytes and audio in memory.
+    const inference = b.addModule("cl1_inference", .{
+        .root_source_file = b.path("src/inference.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+
     // zig build test
     const tests = b.addTest(.{ .root_module = mod });
     const test_step = b.step("test", "Run every unit test in the engine");
     test_step.dependOn(&b.addRunArtifact(tests).step);
+
+    const check_music = b.addExecutable(.{
+        .name = "check_music",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("examples/check_music.zig"),
+            .target = target,
+            .optimize = optimize,
+            .imports = &.{.{ .name = "cl1_inference", .module = inference }},
+        }),
+    });
+    test_step.dependOn(&check_music.step);
+    const check_run = b.addRunArtifact(check_music);
+    check_run.addPassthruArgs();
+    b.step("check-music", "Check a local Pitch, Voice and Drums bundle on generated probes").dependOn(&check_run.step);
 
     // The guide modules are standalone files: each is its own test root.
     // (Guide 05 is already covered: src/ops/gemm.zig imports it.)

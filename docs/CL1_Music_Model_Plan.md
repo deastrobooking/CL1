@@ -4,7 +4,7 @@
 
 The first two products are **turn a performance into editable MIDI** and **split a stereo region into useful stems**. Build them alongside each other. Give neural synthesis a small, separate timing experiment once the first two have working baselines.
 
-Train from scratch on our own sessions, recordings and instrument renders. Use CL1 checkpoints and Zig kernels throughout. Each model has its own training target and can be replaced independently. No external checkpoints, teacher models, embedding services or compatibility work are required.
+All training uses separately prepared assets in the [external development environment](CL1_External_Dataset_Studio.md). [Symbiosis](CL1_Symbiosis_Integration.md) runs local inference only. Use CL1 checkpoints and Zig kernels throughout. Each model has its own training target and can be replaced independently. No external checkpoints, teacher models, embedding services or compatibility work are required.
 
 ## 1. What to build
 
@@ -247,14 +247,14 @@ The current [engine roadmap](ROADMAP.md) describes the unified Zig runtime. The 
 |---|---|---|---|
 | 0 | Sample clock, labeled fixtures, deterministic MIDI writer and correlation baseline | Aligned float WAV loader, manifest, unit mask and real oracle | Exact event times and null tests on boundary fixtures |
 | 1 | Train Pitch with existing dense operations and cross-entropy | Train real Drums on cached frames with existing NHWC convolutions | Overfit a short take and a short stereo region. Save, reload and reproduce |
-| 2 | Implement temporal convolution and train Voice | Add complex multiplication, packing gradients and transform VJPs | Finite-difference checks and eager versus planned agreement |
+| 2 | Verify Voice checkpoint parity on the temporal API | Add complex multiplication, packing gradients and transform VJPs | Finite-difference checks and eager versus planned agreement |
 | 3 | Compare edits on held-out performers | Evaluate printed losses and K1–K3 on held-out families | Save paired audition regions and per-session metrics |
 | 4 | Add bass specialization if errors warrant it | Try K4 or longer context according to measured failures | Repeat a locked evaluation on fresh sessions |
 | Optional | Drive S1 from MIDI and test timing | Keep separator rendering on background workers | Publish the callback measurements before expanding synthesis |
 
 **Engine details that affect scheduling**
 
-- `src/ops/spatial.zig` currently shares padding and dilation across both spatial axes. The square Drums blocks fit directly. For Voice, add independently padded temporal convolution or explicitly pad and crop time. Applying symmetric padding to a singleton frequency axis would change its length.
+- [Temporal convolution](CL1_Native_Temporal_Neural_Networks.md) now supports independent past and future padding. Voice uses centered Conv1D for offline analysis. The causal stream is available for future models trained with causal context.
 - A fixed reshape of contiguous feature rows is cheap. Band packing, dropping padded slots and broadcasting one complex mask over stereo require explicit mappings and additive reverse rules. Test their gradients on one stereo frame before attempting a song.
 - Add fixed audio transforms to `src/ops/schema.zig` and `src/autograd/rules.zig`, then budget worker scratch in `src/compile/program.zig`. The standalone VJPs overwrite their outputs. Accumulate into existing gradients in the engine.
 - Keep separate inference and training plans. The compiled session is a candidate for the synthesis controller. Confirm timing and allocation behavior under a real callback harness before deployment.
