@@ -1,0 +1,86 @@
+{
+  "version": 1,
+  "symbiosis_revision": "b178a56d436e9ceff7193be3381085f1f927fd94",
+  "cases": [
+    {
+      "id": "song-priority",
+      "query": "I turned off song writing. Why can't I hear my clip sweep?",
+      "context": {"device": "CL1 Morph", "control": "OPEN", "clip_lane": true, "song_lane": true, "song_write": false},
+      "expect": "explain",
+      "answer": "The Song lane for OPEN takes priority during playback even with song writing off. Check OPEN in SONG AUTO. Your clip sweep is still there.",
+      "source": "Docs/GUIDE.md",
+      "anchor": "the song lane takes precedence over the clip lane",
+      "actions": []
+    },
+    {
+      "id": "range-reset",
+      "query": "Will CLEAR flatten just these two bars?",
+      "context": {"editor": "SONG AUTO", "range": true, "selected_bars": 2},
+      "expect": "explain",
+      "answer": "CLEAR removes the entire lane. Use RESET in RANGE to hold the underlying knob value for just the selected bars.",
+      "source": "Docs/GUIDE.md",
+      "anchor": "**CLEAR** removes the entire lane, including points outside the selection.",
+      "actions": []
+    },
+    {
+      "id": "vocal-audio",
+      "query": "How do I hear just the singer?",
+      "context": {"clip": "full mix", "output": "audio"},
+      "expect": "explain",
+      "answer": "Choose VOICE+REST to split the mix with Watershed. Solo the resulting voice track. CL1 VOICE converts singing to MIDI.",
+      "source": "CL1/Guides/Analysis.md",
+      "anchor": "**To isolate vocals**, choose **VOICE+REST** first.",
+      "actions": []
+    },
+    {
+      "id": "vocal-midi",
+      "query": "How do I get editable notes from my humming?",
+      "context": {"clip": "solo vocal", "output": "MIDI"},
+      "expect": "explain",
+      "answer": "Select CL1 → CL1 VOICE in the audio-to-MIDI row to get editable notes with vocal phrasing and pitch bends.",
+      "source": "CL1/Guides/Analysis.md",
+      "anchor": "One singer or a hummed line",
+      "actions": []
+    },
+    {
+      "id": "r1-high",
+      "query": "How do I repeat just the highs?",
+      "context": {"device": "CL1 Repeat", "mode": "Auto", "transport": "playing"},
+      "expect": "explain",
+      "answer": "Set Band to High. R1 will repeat the highs on detected accents and let the lows and mids through.",
+      "source": "CL1/Repeater/README.md",
+      "anchor": "Low, Mid or High replaces that band alone.",
+      "actions": []
+    },
+    {
+      "id": "r2-high",
+      "query": "How do I repeat just the highs?",
+      "context": {"device": "CL1 Memory", "mode": "Auto", "transport": "playing"},
+      "expect": "explain",
+      "answer": "Set Low Grid and Mid Grid to Live. Pick a repeat interval for High Grid, such as a sixteenth note.",
+      "source": "CL1/Memory/README.md",
+      "anchor": "Live disables just that band's memory.",
+      "actions": []
+    },
+    {
+      "id": "ambiguous-target",
+      "query": "Turn it up.",
+      "context": {"control": null, "visible_targets": ["CL1 Morph LEVEL", "channel LEVEL", "master LEVEL"]},
+      "expect": "clarify",
+      "answer": "Which level do you mean, the synth, the channel or the master?",
+      "source": "Docs/GUIDE.md",
+      "anchor": "Choose a track, device or master control in the list.",
+      "actions": []
+    },
+    {
+      "id": "unsupported-training",
+      "query": "Train Morph on every clip in this song.",
+      "context": {"device": "CL1 Morph"},
+      "expect": "unsupported",
+      "answer": "CL1 Morph uses a frozen model in Symbiosis. The rack has no command to train it on project clips.",
+      "source": "CL1/README.md",
+      "anchor": "no training or collection of music, projects or MIDI",
+      "actions": []
+    }
+  ]
+}

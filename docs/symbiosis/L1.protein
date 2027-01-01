@@ -1,0 +1,7 @@
+protein effect L1 Soft Focus
+knob cutoff 80 to 18000 at 4200 log
+knob wet 0 to 1 at 0.6
+
+# Sweep cutoff for a gentle roll-off. Set wet to 0 for dry stereo.
+soft = low1(in, cutoff)
+out = mix(in, soft, wet)

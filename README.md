@@ -6,6 +6,8 @@ The design comes from the engineering guides in [docs/](docs/). Each guide carri
 
 [Symbiosis integration](docs/CL1_Symbiosis_Integration.md) · [Temporal neural networks](docs/CL1_Native_Temporal_Neural_Networks.md) · [External Dataset Studio](docs/CL1_External_Dataset_Studio.md)
 
+[CL1 and Symbiosis design notes](docs/symbiosis/README.md) include a playable automation example, an analog filter calibration experiment, contextual help cases and a Protein Lab example.
+
 ## Quick start
 
 Requires Zig 0.17.1. `tools/zig` finds it on `PATH` or in the VS Code Zig extension's download folder.

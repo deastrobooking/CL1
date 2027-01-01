@@ -8,16 +8,24 @@ No training, uploads, project scanning, telemetry, feedback capture or dataset e
 
 In the Symbiosis source build with the S5 adapter, add **CL1 Morph** from Instruments. Connect Notes and stereo Out. Pick Amber and Cedar as the two scenes. Hold a note and move Morph. Open, Drive, Body and String adjust the sound. Level controls the output.
 
-Symbiosis draws the panel using the module descriptor. Use the [S5 guide](CL1_Synth_S5.md) for the offline browser editor, local checkpoint, staging instructions and current limits. The two analysis actions below are separate proposals.
+Symbiosis draws the panel using the module descriptor. Use the [S5 guide](CL1_Synth_S5.md) for the offline browser editor, local checkpoint, staging instructions and current limits. Try the [three automation scenes](symbiosis/README.md#a1-automation) to compare two sweeps on the same instrument.
 
-## Connect the two actions
+## What the Symbiosis preview supports
 
-The [Zig module](../src/inference.zig) is available in CL1. The Symbiosis UI changes below are proposed. Import only the `cl1_inference` build module in the host. Bundle reviewed model files read-only. Run both actions on a background worker because they allocate memory.
+Checked against [Symbiosis b178a56](https://github.com/ECOSYSTEM313/Symbiosis/tree/b178a56d436e9ceff7193be3381085f1f927fd94). The [clip editor guide](https://github.com/ECOSYSTEM313/Symbiosis/blob/b178a56d436e9ceff7193be3381085f1f927fd94/CL1/Guides/Analysis.md) shows the controls. The [host adapter](https://github.com/ECOSYSTEM313/Symbiosis/blob/b178a56d436e9ceff7193be3381085f1f927fd94/src/app/cl1_analysis.zig) runs adapted inference from `src/cl1` on workers and uses embedded checkpoints with checked digests.
+
+- **CL1 → CL1 PITCH** converts a monophonic instrument to editable MIDI. **CL1 → CL1 VOICE** adds vocal phrasing for a single singer. Both feed the existing Starling workflow.
+- **SPLIT AUDIO → CL1 DRUMS** produces aligned Drums and Rest tracks. The host handles conversion to and from 48 kHz. Its alignment and recombination test covers 44.1, 48 and 96 kHz. **VOICE+REST** uses Watershed for vocal isolation.
+- The [R1 Repeat](https://github.com/ECOSYSTEM313/Symbiosis/blob/b178a56d436e9ceff7193be3381085f1f927fd94/CL1/Repeater/README.md) and [R2 Memory](https://github.com/ECOSYSTEM313/Symbiosis/blob/b178a56d436e9ceff7193be3381085f1f927fd94/CL1/Memory/README.md) guides describe the respective single-band and independent three-band repeat controls.
+
+## Reference API for another host
+
+The following examples use CL1's [standalone Zig module](../src/inference.zig). Import only the `cl1_inference` build module in the host. Bundle reviewed model files read-only. Run both actions on a background worker because they allocate memory.
 
 | Action | Host hook | Call and result |
 |---|---|---|
 | Starling → Convert to MIDI | `src/app/starling.zig` after `Takes.render` | Call `transcribe` with mono f32 samples, source rate and Pitch bytes. Add Voice bytes for sung phrasing. Insert a new MIDI clip with notes and bends |
-| Watershed → Drums + remainder | `src/app/apart.zig` through `Network.run` | Add a drums pair to `Want`. Call `separate` with 48 kHz interleaved stereo f32 and Drums bytes. Place both outputs at the same origin |
+| Drums + remainder | `src/app/apart.zig` in the drums branch | Call `separate` with 48 kHz interleaved stereo f32 and Drums bytes. Place both outputs at the same origin |
 
 ```zig
 const cl1 = @import("cl1_inference");
@@ -30,13 +38,13 @@ var midi = try cl1.transcribe(alloc, mono, rate, .{
 });
 defer midi.deinit(alloc);
 
-// In a separate Watershed job.
+// In a separate CL1 Drums job.
 var pair = try cl1.separate(alloc, stereo, 48000, drums_bytes);
 defer pair.deinit(alloc);
 ```
 
 - **Starling** returns positions in source sample frames. Convert to project time once. Preserve bends with a ±2-semitone instrument range. Keep existing Chords, Hits and live tracking unchanged. Voice needs future context.
-- **Watershed** returns `pair.target` and `pair.rest`. Reject other rates until the host has a tested round trip. Route the pair through existing effects once. Mute the original only after both tracks are ready.
+- **CL1 Drums** returns `pair.target` and `pair.rest`. Reject other rates until the host has a tested round trip. Route the pair through existing effects once. Mute the original only after both tracks are ready.
 - **Both** transfer ownership or copy the result before freeing it. On the main thread verify the clip revision and cancellation flag before insertion. Discard stale jobs. Reopening a project must play saved results even without the model.
 
 ## Release check

@@ -1,0 +1,86 @@
+# CL1 × Symbiosis · design notes
+
+**2026-12-31** · [CL1 d80b9ee](https://github.com/deastrobooking/CL1/tree/d80b9ee0207fa22c5362d946f30ce03fe3c53a11) · [Symbiosis b178a56](https://github.com/ECOSYSTEM313/Symbiosis/tree/b178a56d436e9ceff7193be3381085f1f927fd94) · [Existing integration](../CL1_Symbiosis_Integration.md)
+
+**Build A1 first in the DAW. Run C1 alongside it in the lab.** A1 lets an artist hear and edit an idea in a few seconds. C1 asks whether a tiny model can capture the individual character of a circuit. H1 and L1 can start with the host's existing descriptions, examples and compiler.
+
+These are working names. This folder contains examples and experiments. No assistant has been installed in Symbiosis.
+
+| Idea | Try today | Next decision |
+|---|---|---|
+| A1 · Suggest a gesture | Launch three scenes in [A1.symbiosis](A1.symbiosis) | Can an artist get a usable sweep faster than drawing it? |
+| C1 · Profile a filter | [Reproduce the calibration test](C1.md) | Does the network improve a fit on an unfamiliar circuit? |
+| H1 · Explain this | Read [eight examples with sources](H1.json) | Can the answer change correctly with the selected device? |
+| L1 · Draft a Protein | Try [Soft Focus](L1.protein) and [its stereo test](L1_test.zig) | Can a suggestion preserve an existing patch and its mappings? |
+
+## A1 automation
+
+> Open the filter going into bar four. Leave the first part alone and bring it back down before the loop.
+
+Open [A1.symbiosis](A1.symbiosis) in a build with **CL1 Morph**. Launch **Plain**, **Gradual lift** and **Late lift** in turn. Each plays the same sustained test note over four bars at 120 BPM. Select the second or third clip and choose **AUTOMATE → CL1 Morph → OPEN**. Drag a point to change the result.
+
+The two hand-drawn lanes move OPEN from 25 to 75 and back. The gradual lift begins at 0.5 seconds, the late lift at 5 seconds. Both arrive at bar four. Rendering each row at 48 kHz with no tail produced 384,000 stereo frames. The first samples differing from Plain were 24,001 and 240,001, respectively. This is a timing check for a future assistant.
+
+**First interaction.** Select OPEN or MORPH explicitly. Pick a gesture such as *lift*, *dip* or *answer the last bar*. Adjust depth, timing and return. Hear Original, Early and Late at the same transport position. Choose **Keep** to create one undoable lane edit or **Cancel** to discard the preview. Save ordinary project points so the song plays without a model.
+
+**What the model could learn.** Start with deterministic gestures of three to six points. Respect the artist's pinned points and beat grid. Then train a small [CL1 ranker](../../src/music/net.zig) to order those candidates from phrase position, note density, rests, the preceding gesture and the requested depth. Collect paired preferences in a separate development exercise with volunteers. Hold out whole authors and gesture families. Compare ranking against the same choices in fixed order. Measure time to a kept curve and subsequent point edits. Keep the simpler ordering if the ranker adds no benefit.
+
+**Host contract for the first prototype**
+
+- Pin the project revision, clip identity, module ID, setting name, control range, allowed ticks, anchors and seed. `src/app/ui/automation.zig` can display a fallback track level through `seen`. Require an explicit continuous target. Start with a whole clip. The existing highlighted `span` belongs to Song automation.
+- Build candidates on a copy of the complete curve. Use absolute ticks and `Curves.valueOf` to map normalized knob travel to 0–8192. For a later subrange `[start, end)` use `section(start, end - 1)` and restore its time offset before `overlay`. Check neighbors and the loop seam. Reject any edit exceeding the shared clip capacity of 64 knobs or 4,096 points.
+- Explain a conflicting Song lane or macro before offering a curve. Check `src/rack/patch.zig` for priority and `leader`. Block writes during recording or an active Touch/Latch gesture. Preview on an isolated native instrument. Recheck identity, mappings and revision on Keep, then use the normal curve editor and undo path. A stale preview should leave the project untouched.
+- Test cancel, save/reopen, undo/redo, missing targets, an already full clip, unchanged neighbors and a Song override. Compare the kept render with the preview using the same initial state.
+
+## C1 analog behavior
+
+A tiny network estimated two hidden parameters in the existing IR3109 simulation. Using those estimates plus one fitting step gave **0.683–0.684% waveform error** with synthetic measurement noise. Three conventional steps reached **0.683%**. Keep the solver as the baseline. No real circuit has been measured.
+
+The artist-facing experiment is a saved **Character** profile per voice with repeatable **Spread**. The next neural audio experiment would learn the small error that remains after fitting a measured circuit, including any dependence on recent input. See [the study, limits and proposed listening test](C1.md).
+
+## H1 contextual help
+
+Ask *How do I repeat just the highs?* On R1 the answer is **Band → High**. On R2 set **Low Grid** and **Mid Grid** to **Live**, then choose a **High Grid** interval. The active device is more useful than a longer question.
+
+1. Read the current selection through `Ui.described`, `Module.describe` and menu labels. Search a versioned local index of `Docs/GUIDE.md`, `CL1/Guides` and device guides. Weight exact control names and the current device first. Keep device and command IDs with the excerpts.
+2. Show one short answer, the source and a separate navigation affordance. Ask for clarification when the target is ambiguous. Keep lookup read-only. `Finder.open` calls `ui.finish`, which can finish pending edits, and `Finder.run` can execute a command. Use a separate query path.
+3. Start with exact terms and curated aliases. Test a learned reranker only after measuring missed paraphrases. CL1 already has small neural models. Training a general language model would require a separate text corpus, tokenizer, generation runtime and evaluation effort.
+
+[H1.json](H1.json) contains six explanations, one clarification and one unsupported request. Each pins an exact source phrase relative to the Symbiosis root. These are expected answers for review. Test that the correct passage is retrieved, the answer fits the selected device and every case leaves actions empty. Add unseen paraphrases and intentionally wrong device contexts before scoring a model.
+
+## L1 Protein mini IDE
+
+> Make a stereo low-pass effect with cutoff and a wet/dry control.
+
+Try [L1.protein](L1.protein) in a **new effect** in the Lab's Text view. Set wet to zero for dry audio. At full wet, lowering cutoff softens the high end. The test below passed all eight trial settings per rate at 44.1, 48 and 96 kHz. It also checks bit-identical dry stereo, attenuation, isolation between channels and recovery after moving wet back to zero.
+
+```sh
+# From CL1 with Symbiosis beside it
+tools/zig test -OReleaseSafe --dep protein -Mroot=docs/symbiosis/L1_test.zig \
+  -OReleaseSafe --dep analog -Mprotein=../Symbiosis/src/protein/root.zig \
+  -OReleaseSafe -Manalog=../Symbiosis/src/analog/root.zig
+```
+
+**First feature.** Explain a compiler error and offer one small, reviewable change. Retrieve a similar example from the 43 entries in `src/protein/library.zig`. Rank valid operations from `blocks.zig` by device type and the selected input. Use `Sheet.set`, `connect` or `retext` and check `Sheet.keep` for control identity. Preserve knob names, wiring, layout and automation. Limit generation to Protein operations.
+
+**Keep drafts separate.** `Lab.tick` can publish valid text after 350 ms. Compile in a detached buffer with `Program.compile` and return the fault location. Respect the editor's 12 KiB body limit and the compiler's 16 KiB total, eight knobs, 400 steps and 120 boxes. Run `Trial.hold`, surface warnings and block broken drafts. Show a diff and audition on a copy. Only Apply may change the original, with one undo step. Recheck the source revision first.
+
+**Review finding.** In `src/app/ui/lab.zig` the text path in `flush` reads `ui.status` for `error.Broken`. The diagnostic from `change` is in `said[0..said_len]`, which the patch path in `apply` already uses. A failed text edit could show an unrelated message. Add a regression test with a pre-existing status and a draft that fails the trial. Verify that the offending box is named and the previous program keeps playing. This finding comes from code inspection.
+
+## Improvements to existing models
+
+- **Drums.** In the [personalization pilot](../CL1_External_Dataset_Studio.md) one recording improved by 4.335 dB on a later segment while the synthetic suite regressed by 9.05 dB. Split by recording and performer before augmentation. Report both unseen recordings and synthetic regressions. Keep personalized weights separate from the default.
+- **Kick.** The [generated pilot](../CL1_Music_Prototype.md) fell from 25.05 dB with a clean drum bus to 3.61 dB with an estimated bus. Improve the upstream separation first. Compare the complete chain with the direct full-mix estimator, including leakage in kick-free passages.
+- **Pitch and Voice.** Compare against Starling on held-out singers and instruments. Count false notes in rests, missed attacks, octave errors, pitch-bend error and manual corrections per minute. Report bass, breath noise and vibrato separately. Keep Voice paired with its tested Pitch checkpoint.
+
+## Exchange log
+
+Keep development data separate from the DAW. Use synthetic fixtures or deliberately contributed material outside the host. No project scanning, uploads, automatic feedback collection or live training. For each proposal, record the source revisions, fixture, baseline, outcome and a decision in this file.
+
+| Date | From | Topic | Open decision |
+|---|---|---|---|
+| 2026-12-31 | Symbiosis review | A1 | Which gesture would you keep after playing the three scenes? What did you still need to edit? |
+| 2026-12-31 | Symbiosis review | C1 | Do we have an isolated filter or VCA we can measure twice at known settings? |
+| 2026-12-31 | Symbiosis review | H1 and L1 | Which real help question or failing Protein should become the next test case? |
+
+Append replies below with the date, project, topic, example and proposed decision. Link a small reproducible case when possible.
