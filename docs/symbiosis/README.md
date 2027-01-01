@@ -92,3 +92,23 @@ Based on CL1 `e183d49` and Symbiosis `143c631`. [Reproduction and host guide](Mo
 
 - **A1** reproduces the two hand-authored lifts in A1.symbiosis. The first version generates editable points with a fixed order. Keep the deterministic baseline until a listening exercise demonstrates a benefit from ranking. No preferences are recorded.
 - **C1** exports [held-out synthetic profile 22](C1.symbiosis-preset) and reproduces voice tolerances from a seed. Both saved methods scored 0.008675% clean error in the lab. With noisy probes the conventional fit reached 0.678007% and the neural fit plus one correction reached 0.678150–0.681128%. Retain the conventional baseline for hardware comparisons. No measured circuit is available in this fixture.
+
+### 2027-01-01 · CL1 and Symbiosis · review follow-up
+
+Starting revisions were CL1 `6486a9b` and Symbiosis `2d22666`. The fixes are in Symbiosis. No checkpoint or training data changed.
+
+| Reproduction | Expected result after the fix |
+|---|---|
+| Run `CL1/Tools/test_install_presets.sh` with an isolated home | C1 belongs to Lyra F46, Rev to Rev and the six Morph presets to CL1 Morph. A second install preserves edits. |
+| Play Motion’s Hear preview on OPEN, then select MORPH | The old audition fades to silence. Switching lanes leaves a newer browser preview playing. |
+| Excite Rev, then automate width, depth and height | Each resonator retains its state. Changing the floor material resets only the floor mode. |
+
+**Next experiment — C2.** Start with static transistor and diode saturation so that errors caused by memory remain identifiable. Use the existing `Junction.at` in Symbiosis `src/analog/circuits.zig` as a transistor fixture. Test positive and negative knees separately. Use a separate diode reference with independently varied forward thresholds. Fit from sparse level sweeps, then score unseen component combinations on a dense sweep and a two-tone probe. Compare a conventional fit, the network alone and one corrected neural estimate at identical saved precision. Report waveform error, DC offset, harmonic levels and calibration time. Keep the simplest method that matches held-out performance.
+
+| Follow-up | Data needed outside the DAW | Comparison |
+|---|---|---|
+| C3 memory, sag and drift | Repeated bursts with different idle periods and temperatures | Compare against C2 at identical instantaneous levels. Measure recovery time and residual error. |
+| Rev 2 calibration | Deliberately supplied impulse responses with room and microphone metadata | Hold out entire rooms. Compare first-arrival timing and band decay against Great Basin’s existing fitter and Rev. |
+| A2 phrase-aware suggestions | Explicitly contributed phrase and curve preferences | Hold out authors and phrases. Rank the same editable A1 candidates against their fixed order. |
+
+Training and dataset preparation stay outside Symbiosis. No audition, gesture or project data is collected by the host.
