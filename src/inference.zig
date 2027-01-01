@@ -2,8 +2,14 @@
 //! interface. Jobs allocate, so run on a worker. Caller owns each result.
 const std = @import("std");
 pub const gesture = @import("music/gesture.zig");
+pub const phrase = @import("music/phrase.zig");
+pub const ensemble = @import("music/ensemble.zig");
+pub const room_send = @import("music/room_send.zig");
+pub const c3 = @import("music/c3.zig");
+pub const saturation = @import("music/saturation.zig");
 pub const circuit = @import("music/circuit.zig");
 pub const rev = @import("music/rev.zig");
+pub const rev_fit = @import("music/rev_fit.zig");
 const net = @import("music/net.zig");
 const pitch = @import("audio/pitch.zig");
 const tracker = @import("music/pitch_model.zig");

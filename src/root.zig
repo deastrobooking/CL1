@@ -48,8 +48,14 @@ pub const audio = struct {
 pub const music = struct {
     pub const repeat = @import("music/repeat.zig");
     pub const gesture = @import("music/gesture.zig");
+    pub const phrase = @import("music/phrase.zig");
+    pub const ensemble = @import("music/ensemble.zig");
+    pub const room_send = @import("music/room_send.zig");
+    pub const c3 = @import("music/c3.zig");
+    pub const saturation = @import("music/saturation.zig");
     pub const circuit = @import("music/circuit.zig");
     pub const rev = @import("music/rev.zig");
+    pub const rev_fit = @import("music/rev_fit.zig");
     pub const net = @import("music/net.zig");
     pub const fixtures = @import("music/fixtures.zig");
     pub const labels = @import("music/labels.zig");
@@ -104,7 +110,13 @@ test {
     std.testing.refAllDecls(audio);
     std.testing.refAllDecls(music);
     _ = music.gesture;
+    _ = music.phrase;
+    _ = music.ensemble;
+    _ = music.room_send;
     _ = music.rev;
+    _ = music.rev_fit;
+    _ = music.c3;
+    _ = music.saturation;
     _ = music.circuit;
     _ = music.synth.temporal;
     _ = music.synth.instrument;

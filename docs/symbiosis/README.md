@@ -103,7 +103,7 @@ Starting revisions were CL1 `6486a9b` and Symbiosis `2d22666`. The fixes are in 
 | Play Motion’s Hear preview on OPEN, then select MORPH | The old audition fades to silence. Switching lanes leaves a newer browser preview playing. |
 | Excite Rev, then automate width, depth and height | Each resonator retains its state. Changing the floor material resets only the floor mode. |
 
-**Next experiment — C2.** Start with static transistor and diode saturation so that errors caused by memory remain identifiable. Use the existing `Junction.at` in Symbiosis `src/analog/circuits.zig` as a transistor fixture. Test positive and negative knees separately. Use a separate diode reference with independently varied forward thresholds. Fit from sparse level sweeps, then score unseen component combinations on a dense sweep and a two-tone probe. Compare a conventional fit, the network alone and one corrected neural estimate at identical saved precision. Report waveform error, DC offset, harmonic levels and calibration time. Keep the simplest method that matches held-out performance.
+**C2 experiment plan.** Start with static transistor and diode saturation so that errors caused by memory remain identifiable. Use the existing `Junction.at` in Symbiosis `src/analog/circuits.zig` as a transistor fixture. Test positive and negative knees separately. Use a separate diode reference with independently varied forward thresholds. Fit from sparse level sweeps, then score unseen component combinations on a dense sweep and a two-tone probe. Compare a conventional fit, the network alone and one corrected neural estimate at identical saved precision. Report waveform error, DC offset, harmonic levels and calibration time. Keep the simplest method that matches held-out performance.
 
 | Follow-up | Data needed outside the DAW | Comparison |
 |---|---|---|
@@ -112,3 +112,23 @@ Starting revisions were CL1 `6486a9b` and Symbiosis `2d22666`. The fixes are in 
 | A2 phrase-aware suggestions | Explicitly contributed phrase and curve preferences | Hold out authors and phrases. Rank the same editable A1 candidates against their fixed order. |
 
 Training and dataset preparation stay outside Symbiosis. No audition, gesture or project data is collected by the host.
+
+### 2027-01-01 · C2 Saturation
+
+The [offline experiment and rack guide](C2.md) now cover transistor and diode profiles. Baselines were CL1 `6486a9b` and Symbiosis `2d22666` plus the fixes above. With noisy calibration probes the corrected model reached 0.01388% transistor and 0.01212% diode two-tone error across 64 synthetic fixtures per family. Three conventional steps reached 0.01389% and 0.01206%. Keep the solver for comparison and export the corrected estimates for the listening demo. The next useful comparison is C3 against this static baseline after different rest intervals.
+
+### 2027-01-01 · C3 Dynamics
+
+[The C3 calibration and recovery experiment](C3.md) extends C2 with local capacitor charge and linked supply and thermal states. Across 64 simulated profiles the noisy repeat test measured 12.31885% error for static C2, 0.06256% for a conventional dynamic fit and 0.06226% for the network with one correction. Keep both estimators. The nominal C2 path remains bit-identical with all three amounts zero. Test recovery on independent hardware recordings before claiming a measured component match.
+
+### 2027-01-01 · Rev 2
+
+[Offline room calibration and measured comparison](Rev2.md) exports a preset for the existing Rev. Three loudspeaker measurements in one Surrey room gave mean absolute band decay errors of 839.1 ms for Rev at the supplied dimensions, 32.6 ms after calibration and 8.4 ms for fitted Great Basin. Keep Great Basin as the reference. Test more physical rooms before drawing broader conclusions.
+
+### 2027-01-01 · A2 Motion
+
+[Phrase ranking and offline reproduction](A2.md) add three ranked suggestions to the existing Motion editor. On 256 synthetic probes, the first suggestion reproduced the teacher's curve 237 times and the three suggestions included it 256 times. The checkpoint learns programmed preferences. Author-held-out listening evaluation remains open. No DAW interactions are recorded.
+
+### 2027-01-01 · A3 Motion
+
+[Six-lane Morph automation](A3.md) uses the frozen A2 model for the lead and fixed timing and depth rules for the followers. The new room send is internal to Morph. The editor stages 30 points together with isolated preview and one-step undo. Compare the A2 and A3 projects using the same note and lead contours.
