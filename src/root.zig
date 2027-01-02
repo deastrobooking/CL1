@@ -54,7 +54,7 @@ pub const music = struct {
     pub const c3 = @import("music/c3.zig");
     pub const saturation = @import("music/saturation.zig");
     pub const circuit = @import("music/circuit.zig");
-    pub const distressor = @import("music/distressor.zig");
+    pub const pressure = @import("music/pressure.zig");
     pub const forge = @import("music/forge.zig");
     pub const rev = @import("music/rev.zig");
     pub const rev_fit = @import("music/rev_fit.zig");
@@ -124,7 +124,7 @@ test {
     _ = music.c3;
     _ = music.saturation;
     _ = music.circuit;
-    _ = music.distressor;
+    _ = music.pressure;
     _ = music.forge;
     _ = music.synth.temporal;
     _ = music.synth.instrument;

@@ -1,19 +1,19 @@
-//! Compressor in the manner of the Distressor: eight gain curves, two
-//! harmonic stages, a switchable detector and an optional feedback detector,
-//! all around one gain cell. The constants are starting points taken from
-//! public descriptions, not measurements of the hardware.
+//! D1 Pressure combines eight gain curves, two harmonic stages and a
+//! switchable detector with optional feedback around one gain cell.
+//! The constants are design targets pending hardware measurements.
 //!
-//! Order: input gain, gain cell, distortion, (detector tap), audio high-pass,
-//! output gain, level match, mix. No allocation; `process` works in place.
+//! Signal flows from input gain through the gain cell, harmonic stage,
+//! detector tap, audio high-pass, output gain, level match and dry/wet mix.
+//! `process` runs in place without allocation.
 const std = @import("std");
 
-pub const Ratio = enum(u3) { r1_1, r2_1, r3_1, r4_1, r6_1, r10_1_opto, r20_1, nuke };
+pub const Ratio = enum(u3) { r1_1, r2_1, r3_1, r4_1, r6_1, r10_1_slow, r20_1, r100_1 };
 
 const ratio_values = [_]f32{ 1.0, 2.0, 3.0, 4.0, 6.0, 10.0, 20.0, 100.0 };
 const knee_db = [_]f32{ 0.0, 30.0, 20.0, 12.0, 8.0, 4.0, 0.5, 0.5 };
 const threshold_db = [_]f32{ -18.0, -18.0, -18.0, -18.0, -18.0, -18.0, -18.0, -18.0 };
 
-pub const DistMode = enum(u2) { off, dist2, dist3 };
+pub const DistMode = enum(u2) { off, second, third };
 
 pub const Params = struct {
     input_db: f32 = 0.0,
@@ -124,13 +124,13 @@ const DcBlocker = struct {
 
 /// Held to the monotonic side of the parabola, so hard drive stays bounded
 /// instead of squaring the signal.
-fn dist2(x: f32, amount: f32) f32 {
+fn second(x: f32, amount: f32) f32 {
     const lim = 0.45 / amount;
     const c = std.math.clamp(x, -lim, lim);
     return c + amount * c * c;
 }
 
-fn dist3(x: f32, amount: f32) f32 {
+fn third(x: f32, amount: f32) f32 {
     if (amount < 1.0e-6) return x;
     const lim = 0.9 / @sqrt(3.0 * amount);
     const c = std.math.clamp(x, -lim, lim);
@@ -260,7 +260,7 @@ pub const State = struct {
         var attack_ms = std.math.clamp(params.attack_ms, 0.05, 30.0);
         if (ri >= 1 and ri <= 3) attack_ms *= 0.5;
         var release_ms = std.math.clamp(params.release_ms, 50.0, 3500.0);
-        if (params.ratio == .r10_1_opto) release_ms = @max(release_ms, 2000.0);
+        if (params.ratio == .r10_1_slow) release_ms = @max(release_ms, 2000.0);
 
         const a_atk = @exp(-1.0 / (attack_ms * 0.001 * self.sample_rate));
         const a_rel = @exp(-1.0 / (release_ms * 0.001 * self.sample_rate));
@@ -327,8 +327,8 @@ pub const State = struct {
                 const cur = self.gr_db[c];
                 const tgt = target[c].gr;
                 var step = if (tgt > cur) 1.0 - a_atk else 1.0 - a_rel;
-                // Nuke: up to five times faster while deep, slowing on the way back.
-                if (params.ratio == .nuke and tgt < cur) {
+                // 100:1: up to five times faster while deep, slowing on the way back.
+                if (params.ratio == .r100_1 and tgt < cur) {
                     step *= 1.0 + 4.0 * @min(cur / 20.0, 1.0);
                 }
                 // In feedback the loop itself multiplies the step by 1 + slope.
@@ -343,11 +343,11 @@ pub const State = struct {
                 var s = x[c] * dbToLin(-self.gr_db[c]);
                 if (params.dist != .off) {
                     const amt = 0.05 + 0.15 * params.dist_amount;
-                    if (params.dist == .dist2) {
-                        s = dist2(s, amt);
+                    if (params.dist == .second) {
+                        s = second(s, amt);
                         s = self.ch[c].dc.process(s);
                     } else {
-                        s = dist3(s, amt);
+                        s = third(s, amt);
                     }
                 }
                 self.ch[c].y_prev = s;
@@ -424,7 +424,7 @@ test "feedback curve is the feedforward curve read from the output" {
 test "feedback at the fastest attack approaches the target without overshoot" {
     var s: State = .{};
     s.prepare(test_rate);
-    const p: Params = .{ .ratio = .nuke, .feedback = true, .attack_ms = 0.05 };
+    const p: Params = .{ .ratio = .r100_1, .feedback = true, .attack_ms = 0.05 };
     var highest: f32 = 0;
     for (0..4800) |_| {
         var b = [1]f32{1};
@@ -436,9 +436,9 @@ test "feedback at the fastest attack approaches the target without overshoot" {
     try testing.expect(highest < 17.9);
 }
 
-test "nuke release starts faster than the others and still takes its time" {
+test "100:1 release starts faster than the others and still takes its time" {
     var left: [2]f32 = undefined;
-    for ([_]Ratio{ .r20_1, .nuke }, &left) |ratio, *remaining| {
+    for ([_]Ratio{ .r20_1, .r100_1 }, &left) |ratio, *remaining| {
         var s: State = .{};
         s.prepare(test_rate);
         const p: Params = .{ .ratio = ratio, .attack_ms = 0.1, .release_ms = 500 };
@@ -453,7 +453,7 @@ test "nuke release starts faster than the others and still takes its time" {
         }
         remaining.* = s.gr_db[0] / start;
     }
-    // After 100 ms of a 500 ms release: e^-0.2 for the others. Nuke integrates
+    // After 100 ms of a 500 ms release: e^-0.2 for the others. 100:1 integrates
     // x' = -x (1 + x / 5) / tau from its starting depth of 17.82 dB.
     try testing.expectApproxEqAbs(@as(f32, 0.819), left[0], 0.01);
     try testing.expectApproxEqAbs(@as(f32, 0.498), left[1], 0.01);
@@ -478,7 +478,7 @@ test "audio high-pass is 3 dB down at 80 Hz" {
 }
 
 test "hard drive stays bounded in both distortion modes" {
-    for ([_]DistMode{ .dist2, .dist3 }) |mode| {
+    for ([_]DistMode{ .second, .third }) |mode| {
         const peak = sinePeak(.{ .ratio = .r1_1, .dist = mode, .dist_amount = 1, .input_db = 24 }, 100, 1);
         try testing.expect(peak < 4);
     }
@@ -497,7 +497,7 @@ test "in place output does not depend on the block size, and zero mix is dry" {
     for (&input, 0..) |*channel, c| {
         for (channel, 0..) |*v, i| v.* = @sin(@as(f32, @floatFromInt(i * (c + 1))) * 0.07) * 0.8;
     }
-    const p: Params = .{ .ratio = .r6_1, .dist = .dist2, .det_hp = true, .det_band = true, .feedback = true, .audio_hp = true, .level_match = true };
+    const p: Params = .{ .ratio = .r6_1, .dist = .second, .det_hp = true, .det_band = true, .feedback = true, .audio_hp = true, .level_match = true };
     var whole = input;
     var split = input;
     var a: State = .{};
